@@ -46,7 +46,7 @@ from arm_ripper.rip.makemkv_stream import (
     finish_pending_titles,
 )
 from arm_ripper.rip.result import RipResult
-from arm_ripper.source import makemkv_source_url
+from arm_ripper.source import MAKEMKV_OWN_SOURCE_ONLY, makemkv_source_url
 
 logger = logging.getLogger("arm_ripper.rip.makemkv")
 
@@ -98,6 +98,7 @@ def _mkv_all_command(device_path: str, output_dir: Path, minlength_seconds: int)
         "makemkvcon",
         "mkv",
         "--robot",
+        MAKEMKV_OWN_SOURCE_ONLY,
         "--progress=-stdout",
         f"--minlength={minlength_seconds}",
         makemkv_source_url(device_path),

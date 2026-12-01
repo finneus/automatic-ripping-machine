@@ -19,7 +19,7 @@ from arm_common.fileops import tree_size
 from arm_ripper.rip.makemkv_process import compose_error, run_makemkvcon
 from arm_ripper.rip.makemkv_stream import OnDiscProgress, ParserState, RipCallbacks
 from arm_ripper.rip.result import RipResult
-from arm_ripper.source import makemkv_source_url
+from arm_ripper.source import MAKEMKV_OWN_SOURCE_ONLY, makemkv_source_url
 
 logger = logging.getLogger("arm_ripper.rip.makemkv_backup")
 
@@ -43,6 +43,7 @@ async def rip_backup(device_path: str, output_dir: Path, on_progress: OnDiscProg
         "backup",
         "--decrypt",
         "--robot",
+        MAKEMKV_OWN_SOURCE_ONLY,
         "--progress=-stdout",
         makemkv_source_url(device_path),
         str(target),
