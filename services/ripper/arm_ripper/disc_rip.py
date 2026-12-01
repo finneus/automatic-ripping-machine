@@ -99,7 +99,7 @@ class DiscRip:
         ejector: Ejector,
         device: DriveHandle,
         default_min_length_seconds: int,
-        hash_titles: bool,
+        hash_titles: bool = True,
         output_dir: Path,
         job_id: str,
         disc_type: DiscType,

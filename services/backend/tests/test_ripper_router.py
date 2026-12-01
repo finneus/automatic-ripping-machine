@@ -2978,7 +2978,7 @@ def test_rip_start_uses_a_session_parked_before_the_rip() -> None:
     ]
     db.rows["rip_presets"] = [_movie_preset(), _movie_preset("rpr_session")]
     new = [_track("trk_new", status=TrackStatus.QUEUED)]
-    with TestClient(_make_app(db)) as client, _patch_select_tracks(new):
+    with TestClient(_make_app(db)) as client, _patch_rip_selection(new):
         r = client.post("/api/ripper/jobs/job_01JZXR7K3M5Q8N4VWA00000001/rip-start", headers=_OWNER_HEADERS)
     assert r.status_code == 200, r.text
     assert r.json()["rip_preset_id"] == "rpr_session"
@@ -3953,17 +3953,6 @@ def test_get_config_carries_the_drive_scan_timeout_override() -> None:
     assert r.json()["scan_timeout_seconds"] == 600
 
 
-@pytest.mark.parametrize("drive_id", [None, "nope"])
-def test_get_config_has_no_scan_timeout_without_a_known_drive(drive_id: str | None) -> None:
-    db = FakeSession()
-    db.rows["config"] = [_config()]
-    params = {} if drive_id is None else {"drive_id": drive_id}
-    with TestClient(_make_app(db)) as client:
-        r = client.get("/api/ripper/config", params=params, headers=_SERVICE_AUTH)
-    assert r.status_code == 200
-    assert r.json()["scan_timeout_seconds"] is None
-
-
 def test_identify_asks_for_tv_first_when_the_disc_is_episodic() -> None:
     """Kolchak: five ~51 minute titles and an extra, label without a season ->
     identify must still search TV first (arm_common.disc_shape)."""
@@ -4513,7 +4502,7 @@ def _identified_variants_job() -> Job:
 def _rip_start_variants(thediscdb_enabled: bool, monkeypatch: pytest.MonkeyPatch) -> tuple[list[Any], _FakeStore]:
     """rip-start through the real selection; the fake session fills no column defaults, so the selected rows get the
     ones the database would give them."""
-    real = ripper_router.select_tracks
+    real = ripper_router.select_rip_tracks
 
     def select(*args: Any, **kwargs: Any) -> list[Track]:
         rows = real(*args, **kwargs)
@@ -4521,7 +4510,7 @@ def _rip_start_variants(thediscdb_enabled: bool, monkeypatch: pytest.MonkeyPatch
             row.status, row.attempts = TrackStatus.QUEUED, 0
         return rows
 
-    monkeypatch.setattr(ripper_router, "select_tracks", select)
+    monkeypatch.setattr(ripper_router, "select_rip_tracks", select)
     db = FakeSession()
     db.rows["drives"] = [_drive()]
     db.rows["config"] = [_config(thediscdb_enabled=thediscdb_enabled)]

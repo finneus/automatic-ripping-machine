@@ -685,7 +685,12 @@ export type ConfigUpdateRequest = {
      * Manual Wait Seconds
      */
     manual_wait_seconds?: number | null;
+    /**
+     * Preferred Audio Languages
+     */
+    preferred_audio_languages?: Array<string> | null;
     on_previously_ripped?: PreviouslyRippedAction | null;
+    default_retention_policy?: RetentionPolicy | null;
     miss_media_type?: MissMediaType | null;
     miss_titles_kept?: MissTitlesKept | null;
     /**
@@ -840,6 +845,10 @@ export type ConfigView = {
      * Manual Wait Seconds
      */
     manual_wait_seconds: number;
+    /**
+     * Preferred Audio Languages
+     */
+    preferred_audio_languages: Array<string>;
     on_previously_ripped: PreviouslyRippedAction;
     miss_media_type: MissMediaType;
     miss_titles_kept: MissTitlesKept;
@@ -4470,6 +4479,32 @@ export type ResolveResponse = {
 };
 
 /**
+ * ResumeMode
+ *
+ * How a rip resumed after a restart or a lost drive reads the disc again.
+ *
+ * `auto` picks per resume by data (see `ResumePolicy`); the other two force one path.
+ */
+export type ResumeMode = 'auto' | 'mkv_all' | 'per_title';
+
+/**
+ * ResumePolicy
+ *
+ * How a resumed rip chooses between one `mkv all` and one invocation per unsettled title.
+ *
+ * In `auto`, a resume rips per title when the unsettled titles' expected data is at most
+ * `per_title_max_remaining_pct` percent of what `mkv all` would read (every title at or above
+ * the minimum length, settled and unselected ones included). Tunable while the defaults are dialled in.
+ */
+export type ResumePolicy = {
+    mode?: ResumeMode;
+    /**
+     * Per Title Max Remaining Pct
+     */
+    per_title_max_remaining_pct?: number;
+};
+
+/**
  * RetentionPolicy
  */
 export type RetentionPolicy = 'keep_forever' | 'prune_after_session' | 'custom';
@@ -4626,6 +4661,7 @@ export type RipStartResponse = {
      * Min Length Seconds
      */
     min_length_seconds?: number | null;
+    resume_policy?: ResumePolicy;
     /**
      * Min Title Length Seconds
      */
@@ -4733,6 +4769,43 @@ export type ScanResult = {
 };
 
 /**
+ * ScanStream
+ *
+ * One video, audio or subtitle stream of a scanned title, as MakeMKV lists it (SINFO). The review shows them
+ * beside each title, so the operator can tell same-length variants of the film apart.
+ */
+export type ScanStream = {
+    /**
+     * Kind
+     */
+    kind: 'video' | 'audio' | 'subtitle';
+    /**
+     * Language
+     */
+    language?: string | null;
+    /**
+     * Codec
+     */
+    codec?: string | null;
+    /**
+     * Channels
+     */
+    channels?: string | null;
+    /**
+     * Resolution
+     */
+    resolution?: string | null;
+    /**
+     * Forced
+     */
+    forced?: boolean;
+    /**
+     * Commentary
+     */
+    commentary?: boolean;
+};
+
+/**
  * ScanTitle
  */
 export type ScanTitle = {
@@ -4756,6 +4829,30 @@ export type ScanTitle = {
      * Source File
      */
     source_file?: string | null;
+    /**
+     * Audio Languages
+     */
+    audio_languages?: Array<string>;
+    /**
+     * Source Name
+     */
+    source_name?: string | null;
+    /**
+     * Segment Map
+     */
+    segment_map?: string | null;
+    /**
+     * Comment
+     */
+    comment?: string | null;
+    /**
+     * Metadata Language
+     */
+    metadata_language?: string | null;
+    /**
+     * Streams
+     */
+    streams?: Array<ScanStream>;
 };
 
 /**
@@ -5940,6 +6037,22 @@ export type TrackView = {
     identity_provenance?: {
         [key: string]: string;
     } | null;
+};
+
+/**
+ * TranscodeCleanupResult
+ *
+ * What `POST /api/transcodes/cleanup` removed: the number of finished tasks deleted, and any per-task errors.
+ */
+export type TranscodeCleanupResult = {
+    /**
+     * Deleted
+     */
+    deleted: number;
+    /**
+     * Errors
+     */
+    errors: Array<string>;
 };
 
 /**
@@ -9083,6 +9196,22 @@ export type DeleteTranscodeApiTranscodesTaskIdDeleteResponses = {
 };
 
 export type DeleteTranscodeApiTranscodesTaskIdDeleteResponse = DeleteTranscodeApiTranscodesTaskIdDeleteResponses[keyof DeleteTranscodeApiTranscodesTaskIdDeleteResponses];
+
+export type CleanupFinishedTranscodesApiTranscodesCleanupPostData = {
+    body?: never;
+    path?: never;
+    query?: never;
+    url: '/api/transcodes/cleanup';
+};
+
+export type CleanupFinishedTranscodesApiTranscodesCleanupPostResponses = {
+    /**
+     * Successful Response
+     */
+    200: TranscodeCleanupResult;
+};
+
+export type CleanupFinishedTranscodesApiTranscodesCleanupPostResponse = CleanupFinishedTranscodesApiTranscodesCleanupPostResponses[keyof CleanupFinishedTranscodesApiTranscodesCleanupPostResponses];
 
 export type ListGpusApiGpusGetData = {
     body?: never;
