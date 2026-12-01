@@ -142,7 +142,7 @@ async def test_auto_apply_pending_choice_applies_to_an_unidentified_disc() -> No
     assert await auto_apply_allowed(db, job) is True  # type: ignore[arg-type]
 
 
-def _application(status: SessionApplicationStatus) -> SessionApplication:
+def _hand_application(status: SessionApplicationStatus) -> SessionApplication:
     return SessionApplication(
         id="sap_1", session_id="ses_hand", job_id="job_01JZXR7K3M5Q8N4VWA00000001", status=status, overwrite=False
     )
@@ -155,7 +155,7 @@ async def test_auto_apply_never_adds_to_a_job_with_an_application(pending: str |
     operator's choice; auto-apply adds nothing next to it."""
     db = FakeSession()
     _seed(db, default_session_id="ses_default", flag=True)
-    db.rows["session_applications"] = [_application(SessionApplicationStatus.QUEUED)]
+    db.rows["session_applications"] = [_hand_application(SessionApplicationStatus.QUEUED)]
     assert await auto_apply_allowed(db, _job(pending=pending)) is False  # type: ignore[arg-type]
 
 
@@ -163,7 +163,7 @@ async def test_auto_apply_never_adds_to_a_job_with_an_application(pending: str |
 async def test_auto_apply_ignores_cancelled_applications() -> None:
     db = FakeSession()
     _seed(db, default_session_id="ses_default", flag=True)
-    db.rows["session_applications"] = [_application(SessionApplicationStatus.CANCELLED)]
+    db.rows["session_applications"] = [_hand_application(SessionApplicationStatus.CANCELLED)]
     assert await auto_apply_allowed(db, _job()) is True  # type: ignore[arg-type]
 
 

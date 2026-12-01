@@ -244,7 +244,7 @@ async def rip_disc(
     """
     output_dir.mkdir(parents=True, exist_ok=True)
     cmd = _mkv_command(device_path, output_dir, minlength_seconds, title)
-    logger.info(
+    logger.debug(
         "makemkvcon mkv %s device=%s outdir=%s",
         _rip_scope(minlength_seconds, title),
         device_path,

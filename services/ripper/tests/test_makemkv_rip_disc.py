@@ -1337,16 +1337,18 @@ async def _rip_optical_results(
 
 
 async def test_rip_optical_credits_each_title_with_its_own_file_when_one_is_excluded(monkeypatch, tmp_path):
-    """MakeMKV writes `_t00` for title 1 and `_t01` for title 3. Title 1 is
-    excluded but still listed, so title 3 is paired with `_t01`, not `_t00`."""
+    """MakeMKV writes `_t00`, `_t01`, `_t02` for titles 1, 2, 3. Title 1 is
+    excluded but still listed, so title 3 is paired with `_t02`, not `_t01`.
+    (Two titles are kept: with one, the fork rips that title on its own.)"""
     _capture_makemkvcon(monkeypatch)
     (tmp_path / "DISC_t00.mkv").write_bytes(b"a" * 600)
-    (tmp_path / "DISC_t01.mkv").write_bytes(b"b" * 7200)
-    tracks = [_view(1, 600, excluded=True), _view(3, 7200)]
+    (tmp_path / "DISC_t01.mkv").write_bytes(b"c" * 3600)
+    (tmp_path / "DISC_t02.mkv").write_bytes(b"b" * 7200)
+    tracks = [_view(1, 600, excluded=True), _view(2, 3600), _view(3, 7200)]
 
     results = await _rip_optical_results(tmp_path, tracks, 120)
 
-    assert results["trk_3"].output_path == tmp_path / "DISC_t01.mkv"
+    assert results["trk_3"].output_path == tmp_path / "DISC_t02.mkv"
     assert results["trk_3"].size_bytes == 7200
     assert results["trk_1"].output_path == tmp_path / "DISC_t00.mkv"
     assert results["trk_1"].size_bytes == 600
@@ -1370,7 +1372,7 @@ async def test_rip_optical_rips_down_to_the_minimum_it_is_given(monkeypatch, tmp
 async def test_rip_optical_passes_a_higher_minimum_through(monkeypatch, tmp_path):
     captured = _capture_makemkvcon(monkeypatch)
 
-    await _rip_optical_results(tmp_path, [_view(1, 3000)], 300)
+    await _rip_optical_results(tmp_path, [_view(1, 3000), _view(2, 3000)], 300)
 
     assert "--minlength=300" in captured["argv"]
 
@@ -1392,7 +1394,8 @@ async def test_rip_optical_pairs_by_scan_length_when_the_session_minimum_is_abov
 
     results = await _rip_optical_results(tmp_path, tracks, rip_min_length_seconds(300, 60))
 
-    assert "--minlength=300" in captured["argv"]
+    # Title 2 is the only title long enough, so the fork rips it on its own (no `--minlength`, MakeMKV's title id).
+    assert "--minlength=300" not in captured["argv"] and captured["argv"][-2] == "2"
     assert results["trk_2"].output_path == tmp_path / "DISC_t00.mkv"
     assert results["trk_1"].output_path is None
     assert results["trk_1"].error == "track duration 90s below minlength=300s; makemkvcon skipped it"
