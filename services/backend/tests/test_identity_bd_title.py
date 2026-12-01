@@ -81,3 +81,15 @@ def test_part_marker_only_keeps_disc_drops_title() -> None:
     film) keeps the disc claim but must not propose a search title."""
     claims = BD_TITLE.run(_ctx(BdDiscMeta(name="Harry Potter Deathly Hallows P2")))
     assert claims.job.model_dump(exclude_unset=True) == {"disc_number": 2}
+
+
+def test_skips_a_name_that_only_names_the_format() -> None:
+    """The Hobbit UHD's BDMT says only "Blu-ray" (set 1 of 1): a search for it
+    found a concert film called "... Live Blu-ray". The source steps aside so the
+    volume label is searched instead, and the template's set position goes too."""
+    reason = BD_TITLE.applies_to(_ctx(BdDiscMeta(name="Blu-ray", set_number=1, num_sets=1)))
+    assert reason == "BDMT disc name names no title"
+
+
+def test_applies_to_a_format_name_with_a_disc_marker() -> None:
+    assert BD_TITLE.applies_to(_ctx(BdDiscMeta(name="Blu-ray Season 2 Disc 3"))) is None
