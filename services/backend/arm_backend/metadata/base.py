@@ -25,16 +25,18 @@ class LookupTimeout(LookupError):
     """Provider exceeded its per-call timeout budget."""
 
 
-def json_object(response: httpx.Response, provider: str) -> dict[str, Any]:
-    """The JSON object a provider answered with.
+def json_object(r: httpx.Response, provider: str) -> dict[str, Any]:
+    """The body of a 200 as a JSON object.
 
-    A body that is not JSON (a proxy error page, a captive portal) or not a JSON object raises LookupError, so one
-    misbehaving provider counts as that provider's miss instead of failing the whole identify with a 500.
+    A proxy error page or captive portal answers 200 with HTML, and a broken
+    mirror can answer with a bare list. Either raises `LookupError` (one
+    provider's miss, which the dispatcher records and moves past) instead of a
+    ValueError or AttributeError that would escape it and fail identify.
     """
     try:
-        body = response.json()
+        body = r.json()
     except ValueError as e:
-        raise LookupError(f"{provider} returned non-JSON response") from e
+        raise LookupError(f"{provider} returned a non-JSON response") from e
     if not isinstance(body, dict):
-        raise LookupError(f"{provider} returned a JSON response that is not an object")
+        raise LookupError(f"{provider} returned a non-object JSON response")
     return body

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import threading
 from pathlib import Path
 
@@ -109,3 +110,18 @@ async def test_an_unreadable_title_reports_no_digest(tmp_path: Path) -> None:
     hasher.submit(tmp_path / "missing.mkv", 3, then)
     await hasher.finish()
     assert digests == [None]
+
+
+async def test_hash_done_and_verify_lines_are_debug(tmp_path: Path, caplog) -> None:
+    path = tmp_path / "t00.mkv"
+    path.write_bytes(b"x" * 10)
+    hasher = TitleHasher()
+
+    async def then(digest: str | None) -> None:
+        await asyncio.sleep(0.05)
+
+    with caplog.at_level(logging.DEBUG, logger="arm_ripper.rip.title_hasher"):
+        hasher.submit(path, 10, then)
+        await hasher.finish()
+    lines = {r.getMessage().split()[0]: r.levelno for r in caplog.records}
+    assert lines == {"sha256": logging.DEBUG, "verifying": logging.DEBUG}

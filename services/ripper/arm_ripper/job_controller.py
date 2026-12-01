@@ -6,7 +6,7 @@ from typing import Any
 
 import httpx
 
-from arm_common import DiscType, Job, JobStatus, with_log_context
+from arm_common import DiscType, Job, JobStatus, log_event, with_log_context
 from arm_common.schemas import JobView, RipStartResponse, ScanResult, WSEnvelope
 from arm_ripper import raw_dir
 from arm_ripper.backend_client import BackendClient
@@ -16,11 +16,13 @@ from arm_ripper.disc_rip import DiscRip
 from arm_ripper.drive_handle import DriveHandle
 from arm_ripper.eject import Ejector
 from arm_ripper.makemkv_prep import MakeMKVPrep
+from arm_ripper.makemkv_minlength import DEFAULT_MIN_TITLE_LENGTH_SECONDS
 from arm_ripper.ripper_config import ripper_config_or_none
+from arm_ripper.scan.makemkv import SCAN_TIMEOUT_SECONDS
 from arm_ripper.resolution_wait import IDENTIFY_WAIT, RESOLUTION_TIMEOUT_UNSET, REVIEW_WAIT, ResolutionWaiter, WaitSpec
-from arm_ripper.rip.dispatcher import DEFAULT_MIN_LENGTH_SECONDS
+from arm_ripper.rip.dispatcher import NO_RIP_TOOL, rip_tool
+from arm_ripper.rip_events import disc_type_label, rip_started_message
 from arm_ripper.disc_scan import scan_or_none
-from arm_ripper.scan.makemkv import scan_timeout
 from arm_ripper.drive_poll import DriveState, read_drive_status
 from arm_ripper.source import is_file_source
 from arm_ripper.ws_client import WSClient
@@ -45,6 +47,25 @@ def _previously_ripped(response: httpx.Response) -> bool:
     return isinstance(detail, dict) and detail.get("reason") == "previously_ripped"
 
 
+def _log_rip_started(disc_type: DiscType, rip_start: RipStartResponse, **extra_fields: Any) -> None:
+    """Log the `rip.started` event for the rip about to run."""
+    track_count = len(rip_start.tracks)
+    tool = rip_tool(disc_type, rip_start.tracks)
+    if tool == NO_RIP_TOOL:
+        logger.warning("rip cannot start: no rip path for %s", disc_type_label(disc_type))
+        return
+    log_event(
+        logger,
+        "rip.started",
+        rip_started_message(disc_type_label(disc_type), track_count, rip_start.rip_preset_id, tool),
+        disc_type=disc_type.value,
+        track_count=track_count,
+        preset=rip_start.rip_preset_id,
+        tool=tool,
+        **extra_fields,
+    )
+
+
 class JobController:
     """Drives one disc through scan → identify → rip → eject."""
 
@@ -55,7 +76,7 @@ class JobController:
         *,
         ws: WSClient | None = None,
         device_path: str | DriveHandle | None = None,
-        default_min_length_seconds: int = DEFAULT_MIN_LENGTH_SECONDS,
+        default_min_length_seconds: int = DEFAULT_MIN_TITLE_LENGTH_SECONDS,
         hash_titles: bool = True,
         resolution_timeout: float | None = RESOLUTION_TIMEOUT_UNSET,  # type: ignore[assignment]
     ) -> None:
@@ -80,12 +101,10 @@ class JobController:
             self._device = DriveHandle.fixed(device_path)
         # Umount/eject is its own job; it reads the same shared handle.
         self._ejector = Ejector(self._device)
-        # Host-side baseline `--minlength` for `makemkvcon mkv all`. The
-        # backend can override per-rip via `RipStartResponse.min_length_seconds`
-        # (resolved from the Session's `overrides_json["min_length_seconds"]`);
-        # when no override is sent we fall back to this value. Injected by
-        # `main.py` from `ARM_MIN_LENGTH_SECONDS`; tests get the dispatcher
-        # default (600).
+        # Host minimum title length, injected by `main.py` from
+        # `ARM_MIN_LENGTH_SECONDS`: it stands in for the backend's minimum
+        # title length setting when the config can't be read before a scan,
+        # or rip-start comes from a backend that sends none.
         self._default_min_length_seconds = default_min_length_seconds
         # Whether each ripped title's sha256 is computed (`ARM_HASH_TITLES`).
         self._hash_titles = hash_titles
@@ -100,7 +119,7 @@ class JobController:
         self._active_lock = asyncio.Lock()
         # Backend abandons a job by emitting `job.abandoned` over WS; the
         # handler cancels this task to kill the running makemkvcon and free
-        # the raw dir for cleanup. Set inside `_run_pipeline` only.
+        # the raw dir for cleanup. Set by `_claim` and `_start_pipeline` only.
         self._active_task: asyncio.Task[None] | None = None
         self._active_job_id: str | None = None
         # Abandon-triggered eject runs fire-and-forget (the WS handler is
@@ -117,7 +136,8 @@ class JobController:
 
     @property
     def is_active(self) -> bool:
-        return self._active_lock.locked()
+        """True while a pipeline owns the drive, including a pipeline task that has claimed it and not yet run."""
+        return not self.is_idle()
 
     def is_idle(self) -> bool:
         """True when no rip pipeline is running (no active task claimed the lock).
@@ -145,10 +165,10 @@ class JobController:
         another pipeline owns the drive.
 
         The callers (the heartbeat loop, and boot recovery from amain or the poll loop) must keep running while the
-        rip does. Run inline in their task, the rip blocked heartbeats for its whole length, and job.abandoned, which
-        cancels the active task, cancelled the caller instead: the heartbeat loop for good, or amain, exiting the
-        ripper. The task is the active one from the moment it is created, so a heartbeat before it first runs neither
-        starts a second pipeline nor misses an abandon of this job. An error ends only the task, logged.
+        rip does. Running `body` in its own task keeps the caller's loop (and its heartbeats) going for the whole rip,
+        and lets job.abandoned cancel only the rip, never the heartbeat loop or amain. The task is the active one from
+        the moment it is created, so a heartbeat or manual trigger before it first runs neither starts a second
+        pipeline nor misses an abandon of this job. An error ends only the task, logged.
         """
         if not self.is_idle():
             logger.info("%s skipped for job_id=%s: controller already busy", what, job_id)
@@ -306,15 +326,14 @@ class JobController:
         metadata as `pending_session_id`. Caller is the WS dispatcher,
         which fires-and-forgets; we own all error handling.
         """
-        if self.is_active:
-            logger.info("manual.trigger ignored: drive busy with another rip")
-            return
         if self._device_path is None:
             logger.warning("manual.trigger ignored: no device_path bound to controller")
             return
-        await self._run_pipeline(self._device_path, pending_session_id=session_id)
+        await self._run_pipeline(self._device_path, pending_session_id=session_id, trigger="manual.trigger")
 
     async def handle_disc_inserted(self, device_path: str) -> None:
+        # Skips the config lookup while busy; `_run_pipeline` checks again, since a pipeline can claim the drive
+        # during the lookup.
         if self.is_active:
             logger.debug("disc-inserted ignored: drive already busy")
             return
@@ -323,7 +342,7 @@ class JobController:
         if not await self._auto_rip_enabled():
             logger.info("disc-inserted ignored: auto_rip_on_insert=false; trigger via UI to start a rip")
             return
-        await self._run_pipeline(device_path, pending_session_id=None)
+        await self._run_pipeline(device_path, pending_session_id=None, trigger="disc-inserted")
 
     async def _auto_rip_enabled(self) -> bool:
         """Whether a disc insert should start a rip: the auto_rip_on_insert switch, or True when the config can't be
@@ -331,20 +350,32 @@ class JobController:
         cfg = await ripper_config_or_none(self._client, "auto-rip config lookup", "proceeding fail-open")
         return cfg is None or cfg.auto_rip_on_insert
 
-    async def _scan_timeout_seconds(self) -> int | None:
-        """This drive's scan-timeout override, or None (the built-in default) when unset or the config can't be read."""
-        cfg = await ripper_config_or_none(self._client, "scan-timeout config lookup", "using the default scan timeout")
-        return None if cfg is None else cfg.scan_timeout_seconds
+    async def _scan_settings(self) -> tuple[int, float]:
+        """The minimum title length the scan lists titles down to and this drive's scan timeout, or the host minimum
+        and the default timeout when the config can't be read."""
+        fallback = self._default_min_length_seconds
+        cfg = await ripper_config_or_none(
+            self._client, "scan settings lookup", f"using {fallback}s minimum and {SCAN_TIMEOUT_SECONDS:.0f}s timeout"
+        )
+        if cfg is None:
+            return fallback, SCAN_TIMEOUT_SECONDS
+        return cfg.min_title_length_seconds, float(cfg.scan_timeout_seconds)
 
-    async def _run_pipeline(self, device_path: str, *, pending_session_id: str | None) -> None:
+    async def _run_pipeline(self, device_path: str, *, pending_session_id: str | None, trigger: str) -> None:
+        """Scan, identify and rip the disc in `device_path` as the drive's pipeline, or log and return while another
+        pipeline owns the drive. Nothing awaits between the busy check and the claim, so a pipeline that claimed the
+        drive first (a pickup's task that has not run yet included) keeps its claim and stays abandonable."""
+        if self.is_active:
+            logger.info("%s ignored: drive busy with another rip", trigger)
+            return
         async with self._claim(None):
             # Refresh the MakeMKV key before makemkvcon first touches
             # the disc (the scan probe runs it for every disc), so a
             # container up across a beta-key rotation doesn't scan/rip
             # protected discs with a stale key.
             await self._makemkv.prepare()
-            with scan_timeout(await self._scan_timeout_seconds()):
-                scan_result = await scan_or_none(device_path)
+            min_title_length, scan_timeout = await self._scan_settings()
+            scan_result = await scan_or_none(device_path, min_title_length, timeout_seconds=scan_timeout)
             if scan_result is None:
                 return
 
@@ -435,12 +466,7 @@ class JobController:
 
     async def _run_rip(self, job: Job | JobView, device_path: str) -> None:
         rip_start = await self._backend.rip_start(job.id)
-        logger.info(
-            "rip-start job_id=%s preset=%s tracks=%d",
-            job.id,
-            rip_start.rip_preset_id,
-            len(rip_start.tracks),
-        )
+        _log_rip_started(job.disc_type, rip_start)
         await self._execute_rip(
             job_id=job.id,
             disc_type=job.disc_type,
@@ -491,7 +517,7 @@ class JobController:
             # a rip resumed days after a crash must not run on a stale key.
             await self._makemkv.prepare()
             rip_start = await self._client.resume(job.id)
-            logger.info("rip-resume job_id=%s tracks=%d", job.id, len(rip_start.tracks))
+            _log_rip_started(job.disc_type, rip_start, resumed=True)
             await self._execute_rip(
                 job_id=job.id,
                 disc_type=job.disc_type,

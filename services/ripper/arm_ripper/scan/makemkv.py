@@ -1,10 +1,8 @@
 import asyncio
 import logging
-from collections.abc import Iterator
-from contextlib import contextmanager
-from contextvars import ContextVar
 from typing import NamedTuple
 
+from arm_common.schemas.drives import DEFAULT_SCAN_TIMEOUT_SECONDS
 from arm_common import DiscType
 from arm_common.schemas import DiscFingerprintInput, ScanResult, ScanTitle
 from arm_ripper.scan.disc_probe import DiscProbe, probe_disc
@@ -13,28 +11,7 @@ from arm_ripper.source import makemkv_source_url
 
 logger = logging.getLogger("arm_ripper.scan.makemkv")
 
-SCAN_TIMEOUT_SECONDS = 300.0
-
-# The drive's `prescan_timeout` override for the scan in progress; None = SCAN_TIMEOUT_SECONDS. A ContextVar so the
-# job controller sets it around one pipeline's scan without threading it through every scan layer in between.
-_scan_timeout_override: ContextVar[float | None] = ContextVar("scan_timeout_override", default=None)
-
-
-@contextmanager
-def scan_timeout(seconds: int | None) -> Iterator[None]:
-    """Run the block's `makemkvcon info` scans under `seconds`; None or a non-positive value keeps the default."""
-    token = _scan_timeout_override.set(float(seconds) if seconds is not None and seconds > 0 else None)
-    try:
-        yield
-    finally:
-        _scan_timeout_override.reset(token)
-
-
-def current_scan_timeout() -> float:
-    """The timeout one `makemkvcon info` scan runs under now: the drive's override, else SCAN_TIMEOUT_SECONDS."""
-    override = _scan_timeout_override.get()
-    return SCAN_TIMEOUT_SECONDS if override is None else override
-
+SCAN_TIMEOUT_SECONDS = float(DEFAULT_SCAN_TIMEOUT_SECONDS)
 
 # MakeMKV emits this when its hard-coded 60-day beta kill-switch has fired.
 # No registration key overrides it; the binary refuses all protected-disc
@@ -122,12 +99,19 @@ class _InfoRun(NamedTuple):
     returncode: int | None
 
 
-async def _run_info(device_path: str) -> _InfoRun:
-    """Run `makemkvcon info` on the device under the scan timeout.
+async def _run_info(device_path: str, min_title_length_seconds: int, timeout_seconds: float) -> _InfoRun:
+    """Run `makemkvcon info` on the device, killed after `timeout_seconds`.
 
     Raises ScanError when makemkvcon is not on PATH or times out.
     """
-    cmd = ["makemkvcon", "-r", "--cache=1", "info", makemkv_source_url(device_path)]
+    cmd = [
+        "makemkvcon",
+        "-r",
+        "--cache=1",
+        f"--minlength={min_title_length_seconds}",
+        "info",
+        makemkv_source_url(device_path),
+    ]
     logger.info("makemkvcon info device=%s", device_path)
 
     try:
@@ -139,13 +123,12 @@ async def _run_info(device_path: str) -> _InfoRun:
     except FileNotFoundError as e:
         raise ScanError("makemkvcon binary not found on PATH") from e
 
-    timeout = current_scan_timeout()
     try:
-        stdout, stderr, expired = await asyncio.wait_for(_read_makemkvcon_stream(proc), timeout=timeout)
+        stdout, stderr, expired = await asyncio.wait_for(_read_makemkvcon_stream(proc), timeout=timeout_seconds)
     except asyncio.TimeoutError:
         proc.kill()
         await proc.wait()
-        raise ScanError(f"makemkvcon timed out after {timeout}s") from None
+        raise ScanError(f"makemkvcon timed out after {timeout_seconds}s") from None
 
     await proc.wait()
     return _InfoRun(stdout, stderr, expired, proc.returncode)
@@ -183,8 +166,11 @@ def _fingerprints(probe: DiscProbe) -> list[DiscFingerprintInput]:
     return fingerprints
 
 
-async def scan_disc(device_path: str) -> ScanResult:
-    run = await _run_info(device_path)
+async def scan_disc(
+    device_path: str, min_title_length_seconds: int, *, timeout_seconds: float = SCAN_TIMEOUT_SECONDS
+) -> ScanResult:
+    """Scan the disc with `makemkvcon info`, listing titles down to `min_title_length_seconds`, within `timeout_seconds`."""
+    run = await _run_info(device_path, min_title_length_seconds, timeout_seconds)
 
     _raise_for_failure(run)
 
@@ -208,4 +194,5 @@ async def scan_disc(device_path: str) -> ScanResult:
         titles=titles,
         fingerprints=_fingerprints(probe),
         bd_meta=probe.bd_meta,
+        min_title_length_seconds=min_title_length_seconds,
     )
