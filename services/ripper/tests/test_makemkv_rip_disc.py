@@ -1117,6 +1117,11 @@ def test_mkv_command_for_one_title_names_it_in_place_of_all(tmp_path):
     assert cmd[-2:] == ["7", str(tmp_path)]
 
 
+def test_mkv_command_for_one_title_touches_only_its_own_drive(tmp_path):
+    """The single-title rip passes `--noscan` like `mkv all`: probing a drive another ripper reads can stall it."""
+    assert makemkv_rip._mkv_command("/dev/sr0", tmp_path, 120, 7)[:4] == ["makemkvcon", "mkv", "--robot", "--noscan"]
+
+
 def _pending_state(**titles: tuple[bool, bool]) -> makemkv_stream.ParserState:
     """Titles keyed `t<idx>` -> (started_emitted, done_emitted)."""
     state = makemkv_stream.ParserState()
