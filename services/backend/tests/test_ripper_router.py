@@ -4529,13 +4529,14 @@ def _rip_start_variants(thediscdb_enabled: bool, monkeypatch: pytest.MonkeyPatch
 
 def test_rip_start_rips_the_variant_thediscdb_marks_the_main_movie(monkeypatch: pytest.MonkeyPatch) -> None:
     tracks, store = _rip_start_variants(True, monkeypatch)
-    assert {t.source_ref for t in tracks} == {"3"}
+    # Rip-start stores every title of a Blu-ray; the ones not ripped are `excluded`.
+    assert {t.source_ref for t in tracks if not t.excluded} == {"3"}
     assert store.maps_asked == ["tt2488496"]
 
 
 def test_rip_start_leaves_thediscdb_alone_while_it_is_disabled(monkeypatch: pytest.MonkeyPatch) -> None:
     tracks, store = _rip_start_variants(False, monkeypatch)
-    assert len({t.source_ref for t in tracks}) == 1
+    assert len({t.source_ref for t in tracks if not t.excluded}) == 1
     assert store.maps_asked == []
 
 
