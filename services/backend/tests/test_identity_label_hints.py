@@ -156,3 +156,26 @@ def test_label_source_disc_marker_still_emits_title() -> None:
     claims = LABEL.run(_ctx("LOTR_FELLOWSHIP_D2"))
     assert claims.status == "ok"
     assert claims.job.model_dump(exclude_unset=True) == {"disc_number": 2, "title": "lotr fellowship"}
+
+
+@pytest.mark.parametrize(
+    "raw",
+    ["Blu-ray", "BLU-RAY", "Blu-ray™", "Blu-ray Disc", "BD-ROM", "BDMV", "UHD Blu-ray", "4K Ultra HD", "Untitled"],
+)
+def test_parse_label_format_only_name_has_no_title(raw: str) -> None:
+    """A name that only says what the disc is ("Blu-ray", left in by the authoring
+    template) is no search title: a search for it finds a film with the words in
+    its title instead of the disc's."""
+    assert parse_label(raw).title == ""
+
+
+@pytest.mark.parametrize(
+    ("raw", "title"),
+    [("Blu-ray Disc Story", "blu ray disc story"), ("The Disc", "the disc"), ("Arrival - Blu-ray", "arrival")],
+)
+def test_parse_label_keeps_titles_that_contain_format_words(raw: str, title: str) -> None:
+    assert parse_label(raw).title == title
+
+
+def test_parse_label_format_only_name_keeps_its_markers() -> None:
+    assert parse_label("BLU_RAY_S2_D3") == LabelHints("", 2, 3, None)

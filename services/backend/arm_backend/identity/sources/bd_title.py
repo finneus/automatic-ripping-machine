@@ -9,7 +9,7 @@ from arm_common import DiscType
 from arm_common.schemas.identity import JobClaim, SourceClaims
 
 from arm_backend.identity.sources.base import Capability, JobContext
-from arm_backend.identity.sources.label_parser import parse_label
+from arm_backend.identity.sources.label_parser import LabelHints, parse_label
 
 
 class BdTitleSource:
@@ -21,6 +21,8 @@ class BdTitleSource:
             return "not a Blu-ray"
         if ctx.scan.bd_meta is None:
             return "no BDMT disc title"
+        if not _names_the_disc(parse_label(ctx.scan.bd_meta.name)):
+            return "BDMT disc name names no title"
         return None
 
     def inputs(self, ctx: JobContext) -> dict[str, Any]:
@@ -43,6 +45,12 @@ class BdTitleSource:
         if hints.title and not hints.part_marker_only:
             fields["title"] = hints.title
         return SourceClaims(run_at=ctx.now, status="ok", inputs=self.inputs(ctx), job=JobClaim(**fields))
+
+
+def _names_the_disc(hints: LabelHints) -> bool:
+    """True when the disc name carries a title or a season / disc marker; a name like "Blu-ray" carries none, and its
+    set position is the template's too."""
+    return bool(hints.title) or hints.season is not None or hints.disc_number is not None
 
 
 BD_TITLE = BdTitleSource()
