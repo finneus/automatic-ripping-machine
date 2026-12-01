@@ -116,6 +116,7 @@ def _mkv_title_command(device_path: str, output_dir: Path, title_index: int) -> 
         "makemkvcon",
         "mkv",
         "--robot",
+        MAKEMKV_OWN_SOURCE_ONLY,
         "--progress=-stdout",
         makemkv_source_url(device_path),
         str(title_index),
