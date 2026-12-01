@@ -326,6 +326,21 @@ async def test_info_run_lists_titles_down_to_the_configured_minimum(monkeypatch:
     assert "--minlength=60" in captured[0]
 
 
+async def test_info_run_touches_only_its_own_drive(monkeypatch: pytest.MonkeyPatch) -> None:
+    """`--noscan`: makemkvcon must not probe the other drives, one of which another ripper may be reading."""
+    captured: list[tuple[Any, ...]] = []
+
+    async def _factory(*args: Any, **_kw: Any) -> _Proc:
+        captured.append(args)
+        return _Proc(_Stream(b""))
+
+    monkeypatch.setattr(makemkv_mod.asyncio, "create_subprocess_exec", _factory)
+
+    await makemkv_mod._run_info("/dev/sr0", 120, 300.0)
+
+    assert captured[0][:4] == ("makemkvcon", "-r", "--noscan", "--cache=1")
+
+
 async def test_scan_records_the_minimum_it_listed_titles_with(monkeypatch: pytest.MonkeyPatch) -> None:
     _run_ok(monkeypatch, b'CINFO:1,6206,"DVD disc"\n', DiscProbe(crc64=None))
     result = await scan_disc("/dev/sr0", 45)

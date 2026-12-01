@@ -71,6 +71,7 @@ async def test_rip_backup_runs_one_backup_decrypt_command(monkeypatch, tmp_path)
             "backup",
             "--decrypt",
             "--robot",
+            "--noscan",
             "--progress=-stdout",
             "dev:/dev/sr0",
             str(tmp_path / BACKUP_DIRNAME),
