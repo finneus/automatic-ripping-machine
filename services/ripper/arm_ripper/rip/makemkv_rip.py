@@ -107,28 +107,41 @@ def _mkv_all_command(device_path: str, output_dir: Path, minlength_seconds: int)
     ]
 
 
-def _mkv_title_command(device_path: str, output_dir: Path, title_index: int) -> list[str]:
+def _mkv_title_command(
+    device_path: str, output_dir: Path, title_index: int, numbering_minlength_seconds: int | None = None
+) -> list[str]:
     """The single `makemkvcon mkv` argv that rips just `title_index`, the title id the scan's `info` reported.
 
-    MakeMKV numbers titles after its minimum-length filter, so this run passes no `--minlength`: it filters under the
-    same MakeMKV setting the scan's `info` ran under, and the id names the title the scan saw."""
+    MakeMKV numbers titles after its minimum-length filter, so the id names the title the scan saw only under the
+    scan's own minimum: `numbering_minlength_seconds`, passed as `--minlength`. Without it (an older backend that
+    sends no scan minimum) MakeMKV's own setting applies, as it did for that scan. A different minimum shifts the ids:
+    a scan at 1100 s and a rip at MakeMKV's 120 s turned title 1 from the film into the disc's main menu."""
+    minlength = [] if numbering_minlength_seconds is None else [f"--minlength={numbering_minlength_seconds}"]
     return [
         "makemkvcon",
         "mkv",
         "--robot",
         MAKEMKV_OWN_SOURCE_ONLY,
         "--progress=-stdout",
+        *minlength,
         makemkv_source_url(device_path),
         str(title_index),
         str(output_dir),
     ]
 
 
-def _mkv_command(device_path: str, output_dir: Path, minlength_seconds: int, title_index: int | None) -> list[str]:
-    """The argv for this rip: every title of at least `minlength_seconds`, or only `title_index` when one is given."""
+def _mkv_command(
+    device_path: str,
+    output_dir: Path,
+    minlength_seconds: int,
+    title_index: int | None,
+    numbering_minlength_seconds: int | None = None,
+) -> list[str]:
+    """The argv for this rip: every title of at least `minlength_seconds`, or only `title_index` when one is given
+    (numbered under the scan's minimum, `numbering_minlength_seconds`)."""
     if title_index is None:
         return _mkv_all_command(device_path, output_dir, minlength_seconds)
-    return _mkv_title_command(device_path, output_dir, title_index)
+    return _mkv_title_command(device_path, output_dir, title_index, numbering_minlength_seconds)
 
 
 def _rip_scope(minlength_seconds: int, title_index: int | None) -> str:
@@ -209,6 +222,7 @@ async def rip_disc(
     hash_outputs: bool = True,
     stop: asyncio.Event | None = None,
     title: int | None = None,
+    title_numbering_minlength_seconds: int | None = None,
 ) -> RipDiscResult:
     """Rip every title with duration ≥ `minlength_seconds` from the disc
     in `device_path` to `output_dir`. Single makemkvcon invocation; the
@@ -230,7 +244,9 @@ async def rip_disc(
     the overall error (see run_makemkvcon).
 
     `title`, when given, rips only that title (its scan `info` title
-    id) instead of `all`; `minlength_seconds` then plays no part (see
+    id) instead of `all`; `minlength_seconds` then plays no part, and
+    `title_numbering_minlength_seconds` (the minimum the scan listed
+    titles with) keeps the id on the title the scan saw (see
     `_mkv_title_command`). Pass `eligible_source_indexes=[title]`
     with it: MakeMKV writes one file, at output position 0.
 
@@ -245,7 +261,7 @@ async def rip_disc(
     and are FAILED.
     """
     output_dir.mkdir(parents=True, exist_ok=True)
-    cmd = _mkv_command(device_path, output_dir, minlength_seconds, title)
+    cmd = _mkv_command(device_path, output_dir, minlength_seconds, title, title_numbering_minlength_seconds)
     logger.debug(
         "makemkvcon mkv %s device=%s outdir=%s",
         _rip_scope(minlength_seconds, title),

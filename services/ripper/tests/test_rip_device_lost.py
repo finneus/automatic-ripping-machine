@@ -712,6 +712,27 @@ async def test_a_fresh_rip_reads_the_whole_disc_into_the_job_folder(monkeypatch,
     assert calls[0]["output_dir"] == env["raw"]
 
 
+async def test_the_rip_is_told_the_minimum_the_scan_listed_titles_with(monkeypatch, env) -> None:
+    """A single-title rip numbers its titles under the scan's minimum, not the session's: the Two Towers scan listed
+    at 1100 s, and a rip under another minimum named the main menu as title 1."""
+    calls = _script(monkeypatch, [_rip_unsettled])
+    await env["controller"]._execute_rip(
+        job_id=_JOB,
+        disc_type=DiscType.BLURAY,
+        device_path="/dev/sr0",
+        rip_start=RipStartResponse(
+            job_id=_JOB,
+            rip_preset_id="rpr",
+            tracks=[_sized(0, 100)],
+            min_length_seconds=1500,
+            min_title_length_seconds=1100,
+        ),
+    )
+
+    assert calls[0]["min_length_seconds"] == 1500
+    assert calls[0]["scan_min_length_seconds"] == 1100
+
+
 class _PatchSpy:
     async def patch_track(self, track_id: str, **fields: object) -> None:
         return None

@@ -688,6 +688,39 @@ async def test_rip_disc_single_title_names_it_and_leaves_minlength_to_makemkv(mo
     assert result.titles[3].sha256 == hashlib.sha256(b"main feature").hexdigest()
 
 
+async def test_rip_disc_single_title_numbers_its_titles_under_the_scans_minimum(monkeypatch, tmp_path):
+    """The scan listed titles at 1100 s; ripping title 1 under MakeMKV's own 120 s counted the disc's short titles
+    too, and title 1 was the main menu, not the film. The rip passes the scan's minimum, not its own."""
+    captured: dict[str, Any] = {}
+    fake = _FakeProc([b'MSG:5036,0,2,"done","%1 %2","1","titles"\n'])
+
+    async def fake_create_subprocess_exec(*args: Any, **_kwargs: Any) -> _FakeProc:
+        captured["argv"] = list(args)
+        _write_title_file(tmp_path, 1, b"film")
+        return fake
+
+    monkeypatch.setattr(makemkv_rip.asyncio, "create_subprocess_exec", fake_create_subprocess_exec)
+
+    await rip_disc(
+        device_path="/dev/sr0",
+        output_dir=tmp_path,
+        minlength_seconds=1500,
+        eligible_source_indexes=[1],
+        title=1,
+        title_numbering_minlength_seconds=1100,
+    )
+
+    argv = captured["argv"]
+    assert [a for a in argv if a.startswith("--minlength")] == ["--minlength=1100"]
+    assert argv.index("--minlength=1100") < argv.index("dev:/dev/sr0")
+    assert argv[-2:] == ["1", str(tmp_path)]
+
+
+def test_mkv_all_ignores_the_numbering_minimum(tmp_path):
+    assert "--minlength=900" in makemkv_rip._mkv_command("/dev/sr0", tmp_path, 900, None, 1100)
+    assert "--minlength=1100" not in makemkv_rip._mkv_command("/dev/sr0", tmp_path, 900, None, 1100)
+
+
 @pytest.mark.parametrize(
     ("title_index", "expected"),
     [(None, "all minlength=900s"), (3, "title 3")],
