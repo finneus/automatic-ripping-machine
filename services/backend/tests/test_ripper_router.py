@@ -25,6 +25,7 @@ from arm_backend.metadata.base import MetadataResult
 from arm_backend import identify_flow, rip_preset_resolution
 from arm_backend.routers import ripper as ripper_router
 from arm_backend.identity.sources.thediscdb_snapshot import DiscMatch
+from arm_backend.track_selection import UNREADABLE_DISC
 from arm_common import (
     Config,
     ContainerFormat,
@@ -2262,6 +2263,20 @@ def test_rip_start_video_preset_keeping_nothing_is_still_422() -> None:
     assert r.status_code == 422
     assert r.json()["detail"] == "track selection produced zero tracks"
     assert db.rows["tracks"] == []
+
+
+def test_rip_start_of_an_unreadable_disc_fails_the_job_instead_of_a_500() -> None:
+    """The scan read nothing (disc type unknown), the operator identified the job by hand, and rip-start raised a
+    TrackSelectionError: an uncaught 500 the ripper retried every 30 s. It now fails the job with the reason."""
+    scan = {"disc_type": "unknown", "volume_label": "LOTR_TT_PT2", "titles": [], "fingerprints": [], "raw": {}}
+    # The job's own type picks the preset (live, the routed session did); the scan is what read nothing.
+    r, db, hub = _rip_start_with(_selection_preset(TrackSelection.MAIN_FEATURE), scan, disc_type=DiscType.BLURAY)
+    assert r.status_code == 422
+    assert r.json()["detail"] == UNREADABLE_DISC
+    assert db.rows["jobs"][0].status == JobStatus.FAILED
+    assert db.rows["tracks"] == []
+    failed = [e for e in hub.events if e["event_type"] == "rip.failed"]
+    assert [e["payload"]["reason"] for e in failed] == [UNREADABLE_DISC]
 
 
 def test_rip_start_cd_custom_selection_stores_only_the_selected_tracks() -> None:

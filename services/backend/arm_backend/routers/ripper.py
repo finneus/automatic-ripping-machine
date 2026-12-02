@@ -32,7 +32,7 @@ from arm_backend.identity.stage_runner import EpisodeStageRunner
 from arm_backend.routers._deps import get_hub, get_stage_runner
 from arm_backend.min_title_length import env_min_title_length_seconds, min_title_length_seconds
 from arm_backend.rip_outcome import kept_tracks, rip_outcome_counts
-from arm_backend.track_selection import DiscBackupNeedsBluray, select_rip_tracks
+from arm_backend.track_selection import TrackSelectionError, select_rip_tracks
 from arm_backend.ws import WSHub
 from arm_common import (
     Config,
@@ -522,9 +522,11 @@ async def _select_or_fail(
     # below; a FOLDER preset on anything but a Blu-ray is refused here.
     try:
         new_tracks = select_rip_tracks(job.id, scan, preset)
-    except DiscBackupNeedsBluray as exc:
-        # Fail the job with the reason on its event: the ripper gives up on a
-        # 4xx, and the job would otherwise sit IDENTIFIED with nothing to say why.
+    except TrackSelectionError as exc:
+        # A FOLDER preset on a DVD, or a disc the scan could not read (identified
+        # by hand anyway): fail the job with the reason on its event. The ripper
+        # gives up on a 4xx; an uncaught error was a 500 it retried forever, and
+        # the job would otherwise sit IDENTIFIED with nothing to say why.
         await _fail_titleless_source(session, hub, job, str(exc))
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(exc)) from exc
     virtual = None if new_tracks or scan.titles else await _virtual_source_drive(session, job)

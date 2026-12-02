@@ -3,6 +3,12 @@ from arm_common.schemas import ScanResult, ScanTitle, TrackFilters
 
 MAIN_FEATURE_MIN_SECONDS = 45 * 60
 ALL_TRACKS_MIN_SECONDS = 60
+# A scan that read nothing off the disc leaves its type unknown; identifying such a job by hand gives the rip nothing
+# to select from.
+UNREADABLE_DISC = (
+    "the scan read no titles from this disc (it may be dirty, or this drive could not read it); "
+    "clean it or try it in another drive, then rip it again"
+)
 
 
 class TrackSelectionError(ValueError):
@@ -136,7 +142,8 @@ def select_tracks(job_id: str, scan: ScanResult, rip_preset: RipPreset) -> list[
         return _select_video(scan, rip_preset, job_id)
     if scan.disc_type == DiscType.CD:
         return _select_audio(scan, rip_preset, job_id)
-    raise TrackSelectionError(f"cannot select tracks for disc_type={scan.disc_type}")
+    # A DATA disc is dumped whole above, so only an UNKNOWN one (nothing read) is left.
+    raise TrackSelectionError(UNREADABLE_DISC)
 
 
 def select_tracks_for_review(job_id: str, scan: ScanResult, rip_preset: RipPreset) -> list[Track]:

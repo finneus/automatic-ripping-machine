@@ -92,7 +92,11 @@ def _preset() -> RipPreset:
     )
 
 
-def test_select_tracks_unsupported_disc_type_raises() -> None:
+def test_select_tracks_on_an_unreadable_disc_says_what_to_do() -> None:
+    """A scan that read nothing leaves the type unknown; the reason ends up on the failed job, so it says what to do."""
+    from arm_backend.track_selection import UNREADABLE_DISC
+
     scan = ScanResult(disc_type=DiscType.UNKNOWN, titles=[])
-    with pytest.raises(TrackSelectionError, match="cannot select tracks for disc_type"):
+    with pytest.raises(TrackSelectionError) as excinfo:
         select_tracks("job_01JZXR7K3M5Q8N4VWA00000001", scan, _preset())
+    assert str(excinfo.value) == UNREADABLE_DISC
