@@ -13,11 +13,13 @@ from arm_backend.auth import (
     require_service_token,
 )
 from arm_backend.session_drain import after_rip, cancel_parked_applications
+from arm_backend.config import settings
 from arm_backend.crash_recovery import reset_job_for_recovery
 from arm_backend.db import get_session
 from arm_backend.log_safely import log_safely, log_safely_sync
 from arm_backend.metadata import MetadataDispatcher
 from arm_backend.identify_flow import DiscAlreadyRippedError, IdentifyFlow, RippingPausedError, UnknownDriveError
+from arm_backend.pause_policy import PAUSED_DETAIL
 from arm_backend.rip_preset_resolution import (
     RipPresetUnavailable,
     load_routed_session,
@@ -30,6 +32,8 @@ from arm_backend.identity.pipeline import resolve_job
 from arm_backend.identity.proposals import record_preset
 from arm_backend.identity.stage_runner import EpisodeStageRunner
 from arm_backend.routers._deps import get_hub, get_stage_runner
+from arm_backend.audio_preference import preferred_audio_languages
+from arm_backend.main_feature_reference import reference_segment_maps
 from arm_backend.min_title_length import env_min_title_length_seconds, min_title_length_seconds
 from arm_backend.rip_outcome import kept_tracks, rip_outcome_counts
 from arm_backend.track_selection import TrackSelectionError, select_rip_tracks
@@ -66,6 +70,7 @@ from arm_common.schemas import (
     RegisterRequest,
     RipperConfigView,
     RipperHeartbeatRequest,
+    ResumePolicy,
     RipStartResponse,
     ScanResult,
     SdfStatusReport,
@@ -82,6 +87,18 @@ ISO_NO_TITLES = (
     'To keep a copy of the image anyway, rip it again with the "ISO: Full-disc dump" session.'
 )
 FOLDER_NO_TITLES = "MakeMKV found no titles in this disc folder. Check that its BDMV or VIDEO_TS tree is complete."
+DISC_NO_TITLES = (
+    "MakeMKV found no titles on this disc: its scan failed or timed out (the ripper log says why). "
+    "Eject the disc and insert it again to scan it again."
+)
+
+
+async def _no_titles_reason(db: AsyncSession, job: Job) -> str:
+    """Why a job whose scan found no titles fails: an image, a disc folder or a disc in a drive had none."""
+    virtual = await _virtual_source_drive(db, job)
+    if virtual is None:
+        return DISC_NO_TITLES
+    return FOLDER_NO_TITLES if virtual.source_kind == DriveSourceKind.FOLDER else ISO_NO_TITLES
 
 
 async def _virtual_source_drive(db: AsyncSession, job: Job) -> Drive | None:
@@ -409,7 +426,7 @@ async def identify(
     except RippingPausedError as exc:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
-            detail="ripping is paused; no new jobs accepted",
+            detail=PAUSED_DETAIL,
         ) from exc
     except DiscAlreadyRippedError as exc:
         raise HTTPException(
@@ -465,6 +482,10 @@ async def _rip_start_response(
         rip_preset_id=preset_id,
         tracks=[TrackView.model_validate(t) for t in tracks],
         min_length_seconds=min_length_seconds,
+        resume_policy=ResumePolicy(
+            mode=settings.ARM_RESUME_MODE,
+            per_title_max_remaining_pct=settings.ARM_RESUME_PER_TITLE_MAX_REMAINING_PCT,
+        ),
         min_title_length_seconds=await _title_length_floor(session, job),
     )
 
@@ -514,14 +535,22 @@ async def _load_rip_preset(session: AsyncSession, preset_id: str) -> RipPreset:
     return preset
 
 
+async def _thediscdb_reference(session: AsyncSession, request: Request, job: Job) -> frozenset[str]:
+    """TheDiscDB's main-movie segment maps for the job's film, while TheDiscDB is enabled (see
+    `main_feature_reference`)."""
+    cfg = (await session.execute(select(Config).where(col(Config.id) == CONFIG_SINGLETON_ID))).scalar_one_or_none()
+    store = getattr(request.app.state, "thediscdb", None) if cfg is not None and cfg.thediscdb_enabled else None
+    return reference_segment_maps(store, job)
+
+
 async def _select_or_fail(
-    session: AsyncSession, hub: WSHub, job: Job, scan: ScanResult, preset: RipPreset
+    session: AsyncSession, hub: WSHub, job: Job, scan: ScanResult, preset: RipPreset, reference: frozenset[str]
 ) -> list[Track]:
     # A whole-disc preset (ISO dump, FOLDER backup) gives its one track
     # whatever the scan found, so it never lands in the no-titles handling
     # below; a FOLDER preset on anything but a Blu-ray is refused here.
     try:
-        new_tracks = select_rip_tracks(job.id, scan, preset)
+        new_tracks = select_rip_tracks(job.id, scan, preset, await preferred_audio_languages(session), reference)
     except TrackSelectionError as exc:
         # A FOLDER preset on a DVD, or a disc the scan could not read (identified
         # by hand anyway): fail the job with the reason on its event. The ripper
@@ -529,14 +558,15 @@ async def _select_or_fail(
         # the job would otherwise sit IDENTIFIED with nothing to say why.
         await _fail_titleless_source(session, hub, job, str(exc))
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(exc)) from exc
-    virtual = None if new_tracks or scan.titles else await _virtual_source_drive(session, job)
-    if virtual is not None:
+    if not new_tracks and not scan.titles:
         # MakeMKV found nothing in the image (not even once it was unpacked,
-        # arm_ripper.iso_extract) or in the disc folder. Fail it like a disc with no titles, with
-        # the reason on the job's event; never switch it to a full-disc dump
-        # behind the operator's back (that filed the .iso where a movie was
-        # expected). The ripper then exits and the watchdog retires the drive.
-        reason = FOLDER_NO_TITLES if virtual.source_kind == DriveSourceKind.FOLDER else ISO_NO_TITLES
+        # arm_ripper.iso_extract), in the disc folder, or on the disc (its scan
+        # failed or timed out, and the layout sniff kept it a video disc). Fail
+        # it with the reason on the job's event, so it does not sit IDENTIFIED
+        # with nothing to say why; never switch it to a full-disc dump behind
+        # the operator's back (that filed the .iso where a movie was expected).
+        # An ISO ripper then exits and the watchdog retires the drive.
+        reason = await _no_titles_reason(session, job)
         await _fail_titleless_source(session, hub, job, reason)
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=reason)
     if not kept_tracks(new_tracks):
@@ -590,6 +620,7 @@ async def _announce_rip(
 
 @router.post("/jobs/{job_id}/rip-start", response_model=RipStartResponse)
 async def rip_start(
+    request: Request,
     job: Job = Depends(require_drive_owner_by_job),
     session: AsyncSession = Depends(get_session),
     hub: WSHub = Depends(get_hub),
@@ -612,7 +643,8 @@ async def rip_start(
         _require_startable(job)
         scan = _scan_of(job)
         preset = await _load_rip_preset(session, preset_id)
-        new_tracks = await _select_or_fail(session, hub, job, scan, preset)
+        reference = await _thediscdb_reference(session, request, job)
+        new_tracks = await _select_or_fail(session, hub, job, scan, preset, reference)
         await _begin_rip(session, job, new_tracks)
 
         refreshed = await _job_tracks(session, job.id)

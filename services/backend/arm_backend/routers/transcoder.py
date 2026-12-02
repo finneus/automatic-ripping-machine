@@ -22,6 +22,7 @@ The endpoints per `03-protocol.md § Transcode container ↔ Backend`:
 
 import logging
 from datetime import UTC, datetime
+from pathlib import Path
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response, status
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -36,6 +37,7 @@ from arm_backend.metadata.poster import cover_art_urls
 from arm_backend.handbrake_schema_runner import HandbrakeSchemaRunner
 from arm_backend.handbrake_schema_store import SchemaStore, get_schema_store
 from arm_backend.preset_views import preset_view
+from arm_backend.raw_retention import prune_raw_after_sessions
 from arm_backend.routers._deps import get_hub, get_schema_runner
 from arm_backend.routers.images import ImageUnavailable, fetch_allowed_image
 from arm_backend.session_routing import routing_media_type
@@ -193,6 +195,13 @@ def request_media_root() -> str:
     return settings.MEDIA_ROOT
 
 
+def request_raw_root() -> str:
+    # Lazy for the same reason as request_media_root.
+    from arm_backend.config import settings
+
+    return settings.RAW_ROOT
+
+
 @router.post("/tasks/{task_id}/claim", response_model=ClaimTaskResponse)
 async def claim(
     task_id: str,
@@ -343,6 +352,7 @@ async def complete(
 
     outcome = await settle_session_application(db, hub, application)
     await db.commit()
+    await prune_raw_after_sessions(db, job_id, Path(request_raw_root()))
     await db.refresh(task)
     logger.debug("transcode complete task_id=%s output=%s", task.id, task.output_path)
     await log_safely(

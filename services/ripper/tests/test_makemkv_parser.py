@@ -1,12 +1,15 @@
 from pathlib import Path
 
 from arm_common import DiscType
-from arm_common.schemas import ScanTitle
+from arm_common.schemas import ScanStream, ScanTitle
 from arm_ripper.scan.makemkv_info import (
+    _SINFO_TYPE,
     _TINFO_FIELDS,
     _InfoParser,
     _split_robot_line,
+    _scan_stream,
     _scan_title,
+    _stream_flags,
     _to_int,
     parse_makemkvcon_info,
 )
@@ -211,7 +214,7 @@ def test_to_int_parses_ints_and_returns_none_otherwise():
 
 
 def test_tinfo_fields_covers_exactly_the_known_codes():
-    assert set(_TINFO_FIELDS) == {8, 9, 11, 27}
+    assert set(_TINFO_FIELDS) == {8, 9, 11, 16, 26, 27, 28, 49}
 
 
 def test_later_unparseable_chapter_count_keeps_the_earlier_valid_one():
@@ -221,11 +224,11 @@ def test_later_unparseable_chapter_count_keeps_the_earlier_valid_one():
 
 
 def test_scan_title_without_a_duration_is_none():
-    assert _scan_title(0, {"chapter_count": 4}) is None
+    assert _scan_title(0, {"chapter_count": 4}, {}) is None
 
 
 def test_scan_title_with_a_non_int_duration_is_none():
-    assert _scan_title(0, {"duration_seconds": "60"}) is None
+    assert _scan_title(0, {"duration_seconds": "60"}, {}) is None
 
 
 def test_scan_title_builds_the_exact_scan_title_from_a_full_entry():
@@ -235,14 +238,14 @@ def test_scan_title_builds_the_exact_scan_title_from_a_full_entry():
         "size_bytes": 2048,
         "source_file": "title02.mkv",
     }
-    assert _scan_title(2, entry) == ScanTitle(
+    assert _scan_title(2, entry, {}) == ScanTitle(
         index=2, duration_seconds=60, chapter_count=4, size_bytes=2048, source_file="title02.mkv"
     )
 
 
 def test_scan_title_maps_wrongly_typed_optional_values_to_none():
     entry: dict[str, object] = {"duration_seconds": 60, "chapter_count": "4", "size_bytes": "2048", "source_file": 7}
-    assert _scan_title(1, entry) == ScanTitle(index=1, duration_seconds=60)
+    assert _scan_title(1, entry, {}) == ScanTitle(index=1, duration_seconds=60)
 
 
 def test_on_cinfo_code_1_sets_disc_type_only_while_unset():
@@ -315,3 +318,141 @@ def test_scan_titles_sorts_by_index_and_drops_titles_without_duration():
         ScanTitle(index=0, duration_seconds=10),
         ScanTitle(index=2, duration_seconds=30),
     ]
+
+
+# --- SINFO: audio languages per title -------------------------------------------------------------------------------
+
+_SINFO_DISC = [
+    'TINFO:0,9,0,"2:23:10"',
+    'SINFO:0,0,1,6201,"Video"',
+    'SINFO:0,1,1,6202,"Audio"',
+    'SINFO:0,1,3,0,"eng"',
+    'SINFO:0,2,1,6202,"Audio"',
+    'SINFO:0,2,3,0,"jpn"',
+    'SINFO:0,3,1,6203,"Subtitles"',
+    'SINFO:0,3,3,0,"ger"',
+    'TINFO:1,9,0,"2:23:10"',
+    'SINFO:1,1,3,0,"ger"',
+    'SINFO:1,1,1,6202,"Audio"',
+    'SINFO:1,2,1,6202,"Audio"',
+    'SINFO:1,2,3,0,"eng"',
+    'SINFO:1,3,1,6202,"Audio"',
+    'SINFO:1,3,3,0,"deu"',
+    'SINFO:1,4,1,6202,"Audio"',
+    'SINFO:1,4,2,0,"Surround 5.1"',
+    'TINFO:2,9,0,"0:05:00"',
+]
+
+
+def test_reads_each_titles_audio_languages_in_stream_order():
+    _, titles, _ = parse_makemkvcon_info(_SINFO_DISC)
+    assert [t.audio_languages for t in titles] == [["eng", "jpn"], ["deu", "eng"], []]
+
+
+def test_skips_sinfo_with_non_int_fields_or_too_few_fields():
+    parser = _InfoParser()
+    for line in ('SINFO:x,1,1,6202,"Audio"', 'SINFO:0,1,3,"eng"', 'SINFO:0,1,4,0,"English"'):
+        parser.feed(line)
+    assert parser.streams == {}
+
+
+def test_reads_the_title_source_and_segment_map():
+    """#693: TINFO 16 names the playlist or clip a title comes from, TINFO 26 the clips a playlist plays."""
+    lines = [
+        'TINFO:0,9,0,"2:06:51"',
+        'TINFO:0,16,0,"00801.mpls"',
+        'TINFO:0,26,0,"582,580"',
+        'TINFO:1,9,0,"2:06:51"',
+        'TINFO:1,16,0,"00294.m2ts"',
+    ]
+    _label, titles, _disc_type = parse_makemkvcon_info(lines)
+    assert (titles[0].source_name, titles[0].segment_map) == ("00801.mpls", "582,580")
+    assert (titles[1].source_name, titles[1].segment_map) == ("00294.m2ts", None)
+
+
+def test_reads_makemkvs_comment_on_a_title():
+    """TINFO 49: MakeMKV comments the film of a decoy-playlist disc `FPL_MainFeature`; other titles have none."""
+    lines = [
+        'TINFO:0,9,0,"2:00:47"',
+        'TINFO:0,16,0,"00202.mpls"',
+        'TINFO:0,49,0,"FPL_MainFeature"',
+        'TINFO:1,9,0,"2:10:03"',
+        'TINFO:1,16,0,"00203.mpls"',
+    ]
+    _label, titles, _disc_type = parse_makemkvcon_info(lines)
+    assert [t.comment for t in titles] == ["FPL_MainFeature", None]
+
+
+def test_reads_a_titles_metadata_language_as_a_terminological_code():
+    """TINFO 28: the language a title belongs to. A disc with one playlist per language group tells them apart by it;
+    MakeMKV may report the bibliographic form (`ger`), and an empty value is no language."""
+    lines = [
+        'TINFO:0,9,0,"2:20:07"',
+        'TINFO:0,28,0,"ger"',
+        'TINFO:1,9,0,"2:20:07"',
+        'TINFO:1,28,0,"eng"',
+        'TINFO:2,9,0,"2:20:07"',
+        'TINFO:2,28,0,""',
+        'TINFO:3,9,0,"2:20:07"',
+    ]
+    _label, titles, _disc_type = parse_makemkvcon_info(lines)
+    assert [t.metadata_language for t in titles] == ["deu", "eng", None, None]
+
+
+# --- SINFO: each title's streams ------------------------------------------------------------------------------------
+
+_STREAM_DISC = [
+    'TINFO:0,9,0,"2:18:06"',
+    'SINFO:0,0,1,6201,"Video"',
+    'SINFO:0,0,6,0,"HEVC"',
+    'SINFO:0,0,19,0,"3840x2160"',
+    'SINFO:0,1,1,6202,"Audio"',
+    'SINFO:0,1,3,0,"eng"',
+    'SINFO:0,1,6,0,"TrueHD"',
+    'SINFO:0,1,40,0,"7.1"',
+    'SINFO:0,2,1,6202,"Audio"',
+    'SINFO:0,2,3,0,"eng"',
+    'SINFO:0,2,6,0,"AC3"',
+    'SINFO:0,2,22,0,"2048"',
+    'SINFO:0,3,1,6202,"Audio"',
+    'SINFO:0,3,3,0,"ger"',
+    'SINFO:0,3,6,0,"DD+"',
+    'SINFO:0,3,40,0,"5.1"',
+    'SINFO:0,4,1,6202,"Audio"',
+    'SINFO:0,4,3,0,"eng"',
+    'SINFO:0,4,6,0,"AC3"',
+    'SINFO:0,4,22,0,"1"',
+    'SINFO:0,5,1,6203,"Subtitles"',
+    'SINFO:0,5,3,0,"ger"',
+    'SINFO:0,5,6,0,"PGS"',
+    'SINFO:0,5,22,0,"4096"',
+    'SINFO:0,6,1,6203,"Subtitles"',
+    'SINFO:0,6,3,0,"eng"',
+    'SINFO:0,6,22,0,"x"',
+    'SINFO:0,7,1,6209,"Unknown"',
+    'SINFO:0,8,3,0,"fra"',
+    'TINFO:1,9,0,"0:01:00"',
+]
+
+
+def test_reads_each_titles_streams_in_stream_order_without_derived_ones():
+    """SINFO 1/3/6/19/40/22: kind, language, codec, frame size, channel layout and flags of every stream. The AC3 core
+    MakeMKV derives from TrueHD (flag 2048) is left out; flag 1 marks a commentary, 4096 a forced subtitle."""
+    _, titles, _ = parse_makemkvcon_info(_STREAM_DISC)
+    assert titles[0].streams == [
+        ScanStream(kind="video", codec="HEVC", resolution="3840x2160"),
+        ScanStream(kind="audio", language="eng", codec="TrueHD", channels="7.1"),
+        ScanStream(kind="audio", language="deu", codec="DD+", channels="5.1"),
+        ScanStream(kind="audio", language="eng", codec="AC3", commentary=True),
+        ScanStream(kind="subtitle", language="deu", codec="PGS", forced=True),
+        ScanStream(kind="subtitle", language="eng"),
+    ]
+    assert titles[1].streams == []
+
+
+def test_stream_flags_alternate_commentary_and_unparseable_flags():
+    assert _stream_flags("2") == 2
+    assert _stream_flags("") == 0
+    assert _stream_flags("x") == 0
+    assert _scan_stream({_SINFO_TYPE: 6202, 22: "2"}) == ScanStream(kind="audio", commentary=True)
+    assert _scan_stream({_SINFO_TYPE: 6201, 22: 4096}) == ScanStream(kind="video", forced=True)

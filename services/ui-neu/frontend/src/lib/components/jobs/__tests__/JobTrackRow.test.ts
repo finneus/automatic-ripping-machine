@@ -288,6 +288,15 @@ describe('JobTrackRow', () => {
 		expect(text(cell('Rip'))).toContain('Failed');
 	});
 
+	it('shows an excluded track the rip never read as not ripped, and its queued badge before the rip', () => {
+		const skipped = createTrack({ id: 'trk_9', index: 9, excluded: true, status: 'queued', attempts: 0 });
+		renderRow(skipped, { job: { status: 'ripped' } });
+		expect(text(cell('Rip'))).toBe('not ripped');
+		cleanup();
+		renderRow(skipped, { job: { status: 'ripping' } });
+		expect(text(cell('Rip'))).not.toContain('not ripped');
+	});
+
 	it('shows transcode status with fps only while in progress, else a dash', () => {
 		renderRow(pilot());
 		expect(text(cell('Transcode'))).toContain('12.5 fps (avg 10.0)');
@@ -383,6 +392,32 @@ describe('JobTrackRow', () => {
 			await fireEvent.click(await screen.findByText('Picked'));
 			await fireEvent.click(await screen.findByRole('button', { name: 'Apply' }));
 			await waitFor(() => expect(ontitleapplied).toHaveBeenCalledTimes(1));
+		});
+	});
+
+	describe('the scanned title under the title', () => {
+		const scan = {
+			scan_result: {
+				titles: [
+					{ index: 0, duration_seconds: 60 },
+					{ index: 2, duration_seconds: 8286, source_name: '00800.mpls', audio_languages: ['eng', 'deu'] }
+				]
+			}
+		};
+
+		it('shows the playlist and audio of the title the video track was made from', () => {
+			renderRow(failed(), { job: { metadata_json: scan } as Partial<JobView> });
+			const details = within(cell('Title')).getByTestId('track-source-details');
+			expect(details).toHaveTextContent('00800.mpls');
+			expect(details).toHaveTextContent('eng, deu');
+		});
+
+		it('shows nothing for a track of another kind or without a scanned title', () => {
+			renderRow({ ...failed(), kind: 'data_dump' }, { job: { metadata_json: scan } as Partial<JobView> });
+			expect(screen.queryByTestId('track-source-details')).toBeNull();
+			cleanup();
+			renderRow(failed());
+			expect(screen.queryByTestId('track-source-details')).toBeNull();
 		});
 	});
 });

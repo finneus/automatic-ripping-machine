@@ -63,6 +63,8 @@ async def rip_all(
     stop: asyncio.Event | None = None,
     skip_track_ids: Collection[str] = (),
     drive_lost: Callable[[], bool] | None = None,
+    hash_titles: bool = True,
+    per_title: bool = False,
 ) -> None:
     """Rip every track in `tracks` and invoke the lifecycle callbacks.
 
@@ -73,6 +75,8 @@ async def rip_all(
     title's file is cut short, so it is reported unfinished and `stop` is set.
     A resume passes every track so the `mkv all` output positions still line
     up, and the skipped tracks get no callbacks (their new files are deleted).
+    `per_title` (a resume's choice, see `resume_plan`) rips only the unsettled
+    titles instead, one invocation each.
 
     Per disc_type:
     - DVD / BD: one `makemkvcon mkv ... all` invocation for the whole
@@ -82,7 +86,9 @@ async def rip_all(
       DONE/FAILED based on whether MakeMKV produced their file. Titles
       below `min_length_seconds` are skipped by MakeMKV; if the user
       requested one of those, we report FAILED with a clear reason
-      rather than silently ignoring it.
+      rather than silently ignoring it. When the operator kept exactly
+      one eligible title, the invocation rips only that title; the
+      excluded titles are not read and get no callbacks.
     - Any disc whose tracks are all DISC_BACKUP: one `makemkvcon backup --decrypt` (`rip_backup`) for the first track.
     - CD: mark all tracks IN_PROGRESS and run abcde once for the whole
       disc; each track goes DONE as abcde moves it into place, the WAV
@@ -107,6 +113,8 @@ async def rip_all(
             stop=stop,
             skip_track_ids=skip_track_ids,
             drive_lost=drive_lost,
+            hash_titles=hash_titles,
+            per_title=per_title,
         )
         return
 
