@@ -7,7 +7,7 @@ from arm_common import DiscType
 from arm_common.schemas import DiscFingerprintInput, ScanResult, ScanTitle
 from arm_ripper.scan.disc_probe import DiscProbe, probe_disc
 from arm_ripper.scan.makemkv_info import parse_makemkvcon_info
-from arm_ripper.source import makemkv_source_url
+from arm_ripper.source import MAKEMKV_OWN_SOURCE_ONLY, makemkv_source_url
 
 logger = logging.getLogger("arm_ripper.scan.makemkv")
 
@@ -107,6 +107,7 @@ async def _run_info(device_path: str, min_title_length_seconds: int, timeout_sec
     cmd = [
         "makemkvcon",
         "-r",
+        MAKEMKV_OWN_SOURCE_ONLY,
         "--cache=1",
         f"--minlength={min_title_length_seconds}",
         "info",

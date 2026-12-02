@@ -101,6 +101,24 @@ async def _first_spelling(
     return next((c for c in await candidates if spells_initials(c.title, base, initials)), None)
 
 
+def _main_feature_seconds(scan: ScanResult) -> int | None:
+    """The length of the disc's longest title, the one a movie search can check runtimes against; None when the
+    scan lists no title with a length."""
+    return max((t.duration_seconds for t in scan.titles if t.duration_seconds), default=None)
+
+
+def _title_search(
+    source: OnlineSource, cfg: Config, kind: Kind, title: str, year: int | None, runtime_seconds: int | None
+) -> Awaitable[MetadataResult | None] | None:
+    """The source's title search: for a movie with a known main-feature length, the runtime-aware
+    `search_title_near` when the source has it, else `search_title`; None when the source has neither."""
+    near = capability(source, "search_title_near") if kind == "movie" and runtime_seconds else None
+    if near is not None:
+        return near(cfg, title, year, runtime_seconds)  # type: ignore[no-any-return]
+    search = capability(source, "search_title")
+    return None if search is None else search(cfg, kind, title, year)
+
+
 def _dedupe_casefold(candidates: list[_Candidate]) -> list[_Candidate]:
     """Drop candidates whose title repeats an earlier one, ignoring case."""
     seen: set[str] = set()
@@ -194,11 +212,14 @@ class MetadataDispatcher:
             return hit
 
         unique = _dedupe_casefold(_search_candidates(scan, cfg, title_hint, title_hint_is_tv))
+        runtime = _main_feature_seconds(scan)
         if prefer_tv:
-            return await self._search_tv_then_movie(unique, cfg)
-        return await self._search_in_candidate_order(unique, cfg)
+            return await self._search_tv_then_movie(unique, cfg, runtime)
+        return await self._search_in_candidate_order(unique, cfg, runtime)
 
-    async def _search_tv_then_movie(self, candidates: list[_Candidate], cfg: Config) -> MetadataResult | None:
+    async def _search_tv_then_movie(
+        self, candidates: list[_Candidate], cfg: Config, runtime: int | None = None
+    ) -> MetadataResult | None:
         """Search TV for every candidate before any movie; the first hit wins."""
         # The disc itself is TV-shaped (arm_common.disc_shape): search TV for
         # every candidate before any movie, so one candidate's movie
@@ -206,17 +227,19 @@ class MetadataDispatcher:
         # series.
         for kind in ("tv", "movie"):
             for title, year, _ in candidates:
-                hit = await self._search_kind(title, year, cfg, kind)
+                hit = await self._search_kind(title, year, cfg, kind, runtime)
                 if hit is not None:
                     return hit
         return None
 
-    async def _search_in_candidate_order(self, candidates: list[_Candidate], cfg: Config) -> MetadataResult | None:
+    async def _search_in_candidate_order(
+        self, candidates: list[_Candidate], cfg: Config, runtime: int | None = None
+    ) -> MetadataResult | None:
         """Search each candidate in its own kind order; the first hit wins."""
         for title, year, tv_first in candidates:
             kinds: tuple[Kind, Kind] = ("tv", "movie") if tv_first else ("movie", "tv")
             for kind in kinds:
-                hit = await self._search_kind(title, year, cfg, kind)
+                hit = await self._search_kind(title, year, cfg, kind, runtime)
                 if hit is not None:
                     return hit
         return None
@@ -239,10 +262,12 @@ class MetadataDispatcher:
                 return hit
         return None
 
-    async def _search_kind(self, title: str, year: int | None, cfg: Config, kind: Kind) -> MetadataResult | None:
+    async def _search_kind(
+        self, title: str, year: int | None, cfg: Config, kind: Kind, runtime: int | None = None
+    ) -> MetadataResult | None:
         """One kind: the title search, and for a movie whose title ends in initials the hit does not explain
         (`THE_HOBBIT_DOS_EXT`), the film those initials spell, which beats the title search's hit."""
-        hit = await self._search_title(title, year, cfg, kind)
+        hit = await self._search_title(title, year, cfg, kind, runtime)
         split = unexplained_initials(title, hit.title if hit is not None else None) if kind == "movie" else None
         if split is None:
             return hit
@@ -262,13 +287,16 @@ class MetadataDispatcher:
                 return hit
         return None
 
-    async def _search_title(self, title: str, year: int | None, cfg: Config, kind: Kind) -> MetadataResult | None:
-        """One kind: every enabled source for it, in the operator's order; the first hit wins."""
+    async def _search_title(
+        self, title: str, year: int | None, cfg: Config, kind: Kind, runtime: int | None
+    ) -> MetadataResult | None:
+        """One kind: every enabled source for it, in the operator's order; the first hit wins. `runtime` (the disc's
+        main-feature length) lets a source that can break a same-title movie tie by runtime do so."""
         for source in self._walk(cfg, kind, "title", title):
-            search = capability(source, "search_title")
-            if search is None:
+            call = _title_search(source, cfg, kind, title, year, runtime)
+            if call is None:
                 continue
-            hit = await self._call(source.id, search(cfg, kind, title, year), step="title", kind=kind, detail=title)
+            hit = await self._call(source.id, call, step="title", kind=kind, detail=title)
             if hit is not None:
                 return hit
         return None

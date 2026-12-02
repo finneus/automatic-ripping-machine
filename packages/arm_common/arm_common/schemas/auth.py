@@ -80,6 +80,7 @@ class ConfigView(BaseModel):
     ripping_paused: bool
     hold_for_review: bool
     manual_wait_seconds: int
+    preferred_audio_languages: list[str]
     on_previously_ripped: PreviouslyRippedAction
     miss_media_type: MissMediaType
     miss_titles_kept: MissTitlesKept
@@ -129,7 +130,9 @@ class ConfigUpdateRequest(BaseModel):
     ripping_paused: bool | None = None
     hold_for_review: bool | None = None
     manual_wait_seconds: int | None = None
+    preferred_audio_languages: list[str] | None = None
     on_previously_ripped: PreviouslyRippedAction | None = None
+    default_retention_policy: RetentionPolicy | None = None
     miss_media_type: MissMediaType | None = None
     miss_titles_kept: MissTitlesKept | None = None
     notifications_enabled: bool | None = None

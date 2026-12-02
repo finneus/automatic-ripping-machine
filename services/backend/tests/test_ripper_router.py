@@ -1275,7 +1275,7 @@ def test_identify_miss_stores_the_exact_and_the_fuzzy_attempts() -> None:
     app = _make_app(db, dispatcher=_BothMiss(None, attempts=[_MISS]))
     app.state.thediscdb = _FakeStore(_thediscdb_match())
     scan = _scan_dict("bluray")
-    scan["titles"] = [{"index": 0, "duration_seconds": 7894, "source_file": "00001.mpls"}]
+    scan["titles"] = [{"index": 0, "duration_seconds": 7894, "source_name": "00001.mpls"}]
     scan["fingerprints"] = [{"algo": "thediscdb", "value": "2D61282D8DA5EAC2CA87B451BCE9A055"}]
     out = _identify(app, scan)
     assert out["metadata_json"]["identify_attempts"] == [imdb_miss, _MISS]
@@ -1501,13 +1501,19 @@ def _scan_dict_with_hash() -> dict[str, Any]:
 
 
 class _FakeStore:
-    def __init__(self, match: DiscMatch | None) -> None:
+    def __init__(self, match: DiscMatch | None, maps: frozenset[str] = frozenset()) -> None:
         self.match = match
+        self.maps = maps
         self.called_with: list[str] = []
+        self.maps_asked: list[str] = []
 
     def lookup(self, content_hash: str) -> DiscMatch | None:
         self.called_with.append(content_hash)
         return self.match
+
+    def main_movie_segment_maps(self, imdb_id: str) -> frozenset[str]:
+        self.maps_asked.append(imdb_id)
+        return self.maps
 
 
 def test_identify_thediscdb_match_stamps_map_and_uses_exact_identity(job_log: LineCapture) -> None:
@@ -1524,7 +1530,7 @@ def test_identify_thediscdb_match_stamps_map_and_uses_exact_identity(job_log: Li
     app.state.thediscdb = _FakeStore(_thediscdb_match())
 
     scan = _scan_dict("bluray")
-    scan["titles"] = [{"index": 0, "duration_seconds": 7894, "source_file": "00001.mpls"}]
+    scan["titles"] = [{"index": 0, "duration_seconds": 7894, "source_name": "00001.mpls"}]
     scan["fingerprints"] = [{"algo": "thediscdb", "value": "2D61282D8DA5EAC2CA87B451BCE9A055"}]
 
     with TestClient(app) as client:
@@ -1714,7 +1720,7 @@ def test_identify_thediscdb_match_survives_total_identify_miss() -> None:
     app.state.thediscdb = _FakeStore(_thediscdb_match())
 
     scan = _scan_dict("bluray")
-    scan["titles"] = [{"index": 0, "duration_seconds": 7894, "source_file": "00001.mpls"}]
+    scan["titles"] = [{"index": 0, "duration_seconds": 7894, "source_name": "00001.mpls"}]
     scan["fingerprints"] = [{"algo": "thediscdb", "value": "2D61282D8DA5EAC2CA87B451BCE9A055"}]
 
     with TestClient(app) as client:
@@ -2952,6 +2958,32 @@ def test_rip_start_uses_pending_session_rip_preset() -> None:
     assert r.json()["rip_preset_id"] == "rpr_session"
 
 
+def test_rip_start_uses_a_session_parked_before_the_rip() -> None:
+    """ "Apply session" in the review card before Start parks the application;
+    the rip must already use that session's rip preset (e.g. main feature),
+    not the disc-type archive default that rips every title."""
+    db = FakeSession()
+    db.rows["config"] = [_config()]
+    db.rows["drives"] = [_drive()]
+    db.rows["jobs"] = [_job(status=JobStatus.IDENTIFIED, meta={"scan_result": _scan_dict()})]
+    db.rows["tracks"] = []
+    db.rows["sessions"] = [_session_row()]
+    db.rows["session_applications"] = [
+        SessionApplication(
+            id="sap_parked",
+            session_id="ses_r",
+            job_id="job_01JZXR7K3M5Q8N4VWA00000001",
+            status=SessionApplicationStatus.WAITING_IDENTIFY,
+        )
+    ]
+    db.rows["rip_presets"] = [_movie_preset(), _movie_preset("rpr_session")]
+    new = [_track("trk_new", status=TrackStatus.QUEUED)]
+    with TestClient(_make_app(db)) as client, _patch_rip_selection(new):
+        r = client.post("/api/ripper/jobs/job_01JZXR7K3M5Q8N4VWA00000001/rip-start", headers=_OWNER_HEADERS)
+    assert r.status_code == 200, r.text
+    assert r.json()["rip_preset_id"] == "rpr_session"
+
+
 def test_rip_start_resolves_routed_session_exactly_once() -> None:
     """Rip-start must resolve the routed session ONE
     time per request (preset choice + min-length override both derive from
@@ -3793,9 +3825,10 @@ async def test_persist_review_tracks_skips_a_dvd_under_the_backup_session() -> N
     assert [t for t in db.added if type(t).__name__ == "Track"] == []
 
 
-def test_rip_start_optical_without_titles_is_still_422() -> None:
-    """The fallback is for ISO sources only: a physical disc that scans to no
-    titles keeps the 422 (the ripper abandons it, as before)."""
+def test_rip_start_optical_without_titles_fails_the_job_with_the_reason() -> None:
+    """#674: a disc in a drive that scans to no titles (its MakeMKV scan failed
+    or timed out) fails with the reason on its event; no ISO fallback, and the
+    ripper still gets the 422 it abandons the disc on."""
     db = FakeSession()
     db.rows["config"] = [_config()]
     db.rows["drives"] = [_drive()]
@@ -3803,10 +3836,17 @@ def test_rip_start_optical_without_titles_is_still_422() -> None:
     db.rows["tracks"] = []
     db.rows["sessions"] = [_session_row(), _iso_dump_session()]
     db.rows["rip_presets"] = [_movie_preset(), _movie_preset("rpr_session"), _iso_dump_preset()]
-    with TestClient(_make_app(db)) as client:
+    hub = _RecordingHub()
+    app = _make_app(db)
+    app.state.ws_hub = hub
+    with TestClient(app) as client:
         r = client.post("/api/ripper/jobs/job_01JZXR7K3M5Q8N4VWA00000001/rip-start", headers=_OWNER_HEADERS)
     assert r.status_code == 422
-    assert "zero tracks" in r.json()["detail"]
+    assert r.json()["detail"] == ripper_router.DISC_NO_TITLES
+    assert db.rows["jobs"][0].status == JobStatus.FAILED
+    assert db.rows["tracks"] == []
+    failed = [e for e in hub.events if e["event_type"] == "rip.failed"]
+    assert [e["payload"]["reason"] for e in failed] == [ripper_router.DISC_NO_TITLES]
 
 
 def test_rip_start_titleless_disc_folder_says_folder_not_iso() -> None:
@@ -3826,8 +3866,8 @@ def test_rip_start_titleless_disc_folder_says_folder_not_iso() -> None:
 
 
 def test_rip_start_job_without_drive_is_not_treated_as_an_iso() -> None:
-    """A job with no drive (its drive row was removed) is not an ISO source: a
-    plain 422, and the job is not failed."""
+    """A job with no drive (its drive row was removed) is not an ISO source: it
+    fails with the reason for a disc, not the ISO one."""
     db = FakeSession()
     db.rows["config"] = [_config()]
     db.rows["drives"] = [_virtual_drive()]
@@ -3847,7 +3887,8 @@ def test_rip_start_job_without_drive_is_not_treated_as_an_iso() -> None:
         with TestClient(_make_app(db)) as client:
             r = client.post("/api/ripper/jobs/job_01JZXR7K3M5Q8N4VWA00000001/rip-start", headers=_OWNER_HEADERS)
     assert r.status_code == 422
-    assert job.status == JobStatus.IDENTIFIED
+    assert r.json()["detail"] == ripper_router.DISC_NO_TITLES
+    assert job.status == JobStatus.FAILED
 
 
 # --- per-drive auto-rip override ---
@@ -3901,6 +3942,15 @@ def test_get_config_unknown_drive_falls_back_to_global() -> None:
     with TestClient(_make_app(db)) as client:
         r = client.get("/api/ripper/config", params={"drive_id": "nope"}, headers=_SERVICE_AUTH)
     assert r.json()["auto_rip_on_insert"] is False
+
+
+def test_get_config_carries_the_drive_scan_timeout_override() -> None:
+    db = FakeSession()
+    db.rows["config"] = [_config()]
+    db.rows["drives"] = [Drive(id="drv_1", hostname="h", device_path="/dev/sr1", prescan_timeout=600)]
+    with TestClient(_make_app(db)) as client:
+        r = client.get("/api/ripper/config", params={"drive_id": "drv_1"}, headers=_SERVICE_AUTH)
+    assert r.json()["scan_timeout_seconds"] == 600
 
 
 def test_identify_asks_for_tv_first_when_the_disc_is_episodic() -> None:
@@ -4386,6 +4436,159 @@ def test_identify_single_fuzzy_cd_hit_is_applied_with_music_auto_apply_on() -> N
     out = _identify_with(db, result, _scan_dict("cd")).json()
     assert out["status"] == "identified" and out["title"] == "Album"
     assert out["metadata_json"].get("identity_suggestion") is None
+
+
+# --- main feature among same-length variants: TheDiscDB's main movie by segment map -------------------------------
+
+_MAIN_FEATURE_PRESET = RipPreset(
+    id="rpr_main_feature",
+    name="Main feature only",
+    media_type=MediaType.MOVIE,
+    is_builtin=False,
+    track_selection=TrackSelection.MAIN_FEATURE,
+    identification_mode=IdentificationMode.SKIP,
+    output_mode=OutputMode.TRACKS,
+)
+_MAIN_FEATURE_SESSION = Session(
+    id="ses_routed",
+    name="Main feature session",
+    media_type=MediaType.MOVIE,
+    is_builtin=False,
+    rip_preset_id="rpr_main_feature",
+    output_path_template="{title}/{title}.mkv",
+)
+# The Force Awakens UHD (European pressing): 00802, 00803, 00801, 00800 - only the opening clip differs.
+_FORCE_AWAKENS_TITLES = [
+    {"index": i, "duration_seconds": 8286, "size_bytes": 58_000, "audio_languages": ["eng"], "segment_map": m}
+    for i, m in enumerate(["59,56", "57,56", "58,56", "55,56"])
+]
+
+
+def test_identify_hold_keeps_the_variant_thediscdb_marks_the_main_movie() -> None:
+    """The disc's own hash is unknown to TheDiscDB, but the film's other pressing plays its main movie from clips
+    55,56: the review keeps that variant, not the first of four equal ones."""
+    db = FakeSession()
+    db.rows["drives"] = [_drive()]
+    db.rows["config"] = [_config(hold_for_review=True, thediscdb_enabled=True)]
+    db.rows["rip_presets"] = [_movie_preset(), _MAIN_FEATURE_PRESET]
+    db.rows["sessions"] = [_MAIN_FEATURE_SESSION]
+    result = MetadataResult(
+        title="Star Wars: The Force Awakens", year=2015, kind="movie", payload={"imdb_id": "tt2488496"}
+    )
+    app = _make_app(db, dispatcher=_Dispatcher(result))
+    app.state.thediscdb = _FakeStore(None, frozenset({"55,56"}))
+    scan = _scan_dict("bluray")
+    scan["titles"] = _FORCE_AWAKENS_TITLES
+    body = {"drive_id": "drv_x", "scan_result": scan, "pending_session_id": "ses_routed"}
+    with TestClient(app) as client:
+        r = client.post("/api/ripper/identify", json=body, headers=_SERVICE_AUTH)
+    assert r.status_code == 200
+    assert app.state.thediscdb.maps_asked == ["tt2488496"]
+    tracks = {row.source_ref: row for row in db.added if type(row).__name__ == "Track"}
+    assert [ref for ref, t in sorted(tracks.items()) if not t.excluded] == ["3"]
+
+
+def _identified_variants_job() -> Job:
+    meta = {
+        "scan_result": {**_scan_dict("bluray"), "titles": _FORCE_AWAKENS_TITLES},
+        "identity": {"provider": "tmdb", "external_ids": {"imdb": "tt2488496"}},
+    }
+    job = _job(status=JobStatus.IDENTIFIED, disc_type=DiscType.BLURAY, meta=meta)
+    job.media_type = MediaType.MOVIE
+    job.pending_session_id = "ses_routed"
+    return job
+
+
+def _rip_start_variants(thediscdb_enabled: bool, monkeypatch: pytest.MonkeyPatch) -> tuple[list[Any], _FakeStore]:
+    """rip-start through the real selection; the fake session fills no column defaults, so the selected rows get the
+    ones the database would give them."""
+    real = ripper_router.select_rip_tracks
+
+    def select(*args: Any, **kwargs: Any) -> list[Track]:
+        rows = real(*args, **kwargs)
+        for row in rows:
+            row.status, row.attempts = TrackStatus.QUEUED, 0
+        return rows
+
+    monkeypatch.setattr(ripper_router, "select_rip_tracks", select)
+    db = FakeSession()
+    db.rows["drives"] = [_drive()]
+    db.rows["config"] = [_config(thediscdb_enabled=thediscdb_enabled)]
+    db.rows["jobs"] = [_identified_variants_job()]
+    db.rows["tracks"] = []
+    db.rows["rip_presets"] = [_MAIN_FEATURE_PRESET]
+    db.rows["sessions"] = [_MAIN_FEATURE_SESSION]
+    app = _make_app(db)
+    store = _FakeStore(None, frozenset({"55,56"}))
+    app.state.thediscdb = store
+    with TestClient(app) as client:
+        r = client.post("/api/ripper/jobs/job_01JZXR7K3M5Q8N4VWA00000001/rip-start", headers=_OWNER_HEADERS)
+    assert r.status_code == 200
+    return [row for row in db.added if type(row).__name__ == "Track"], store
+
+
+def test_rip_start_rips_the_variant_thediscdb_marks_the_main_movie(monkeypatch: pytest.MonkeyPatch) -> None:
+    tracks, store = _rip_start_variants(True, monkeypatch)
+    # Rip-start stores every title of a Blu-ray; the ones not ripped are `excluded`.
+    assert {t.source_ref for t in tracks if not t.excluded} == {"3"}
+    assert store.maps_asked == ["tt2488496"]
+
+
+def test_rip_start_leaves_thediscdb_alone_while_it_is_disabled(monkeypatch: pytest.MonkeyPatch) -> None:
+    tracks, store = _rip_start_variants(False, monkeypatch)
+    assert len({t.source_ref for t in tracks if not t.excluded}) == 1
+    assert store.maps_asked == []
+
+
+def _identify_force_awakens(thediscdb_maps: frozenset[str]) -> tuple[dict[str, Any], dict[str, Any]]:
+    db = FakeSession()
+    db.rows["drives"] = [_drive()]
+    db.rows["config"] = [_config(hold_for_review=True, thediscdb_enabled=True)]
+    db.rows["rip_presets"] = [_movie_preset(), _MAIN_FEATURE_PRESET]
+    db.rows["sessions"] = [_MAIN_FEATURE_SESSION]
+    result = MetadataResult(
+        title="Star Wars: The Force Awakens", year=2015, kind="movie", payload={"imdb_id": "tt2488496"}
+    )
+    app = _make_app(db, dispatcher=_Dispatcher(result))
+    app.state.thediscdb = _FakeStore(None, thediscdb_maps)
+    scan = _scan_dict("bluray")
+    scan["titles"] = [{**t, "source_name": f"0080{n}.mpls"} for n, t in zip((2, 3, 1, 0), _FORCE_AWAKENS_TITLES)]
+    body = {"drive_id": "drv_x", "scan_result": scan, "pending_session_id": "ses_routed"}
+    with TestClient(app) as client:
+        r = client.post("/api/ripper/identify", json=body, headers=_SERVICE_AUTH)
+    assert r.status_code == 200
+    return r.json(), {"job": db.rows["jobs"][0]}
+
+
+def test_identify_hold_pauses_the_countdown_when_the_main_feature_is_a_guess(caplog: pytest.LogCaptureFixture) -> None:
+    """Four equal variants and no TheDiscDB match: the review waits for the operator instead of ripping a guess."""
+    with caplog.at_level(logging.WARNING, logger="arm_backend.identify_flow"):
+        out, rows = _identify_force_awakens(frozenset())
+    assert out["status"] == "awaiting_review"
+    assert rows["job"].manual_pause is True
+    assert "4 same-length variants" in caplog.text
+    assert "00802.mpls, 00803.mpls, 00801.mpls, 00800.mpls" in caplog.text
+
+
+def test_identify_hold_keeps_the_countdown_when_thediscdb_names_the_variant() -> None:
+    _out, rows = _identify_force_awakens(frozenset({"55,56"}))
+    assert not rows["job"].manual_pause
+
+
+def test_hold_names_a_variant_without_a_playlist_by_its_title_index(caplog: pytest.LogCaptureFixture) -> None:
+    from arm_common.schemas import ScanTitle
+
+    job = _job(status=JobStatus.AWAITING_REVIEW, disc_type=DiscType.BLURAY)
+    titles = [ScanTitle(index=4, duration_seconds=8286), ScanTitle(index=7, duration_seconds=8286)]
+    with caplog.at_level(logging.WARNING, logger="arm_backend.identify_flow"):
+        identify_flow._hold_a_guessed_main_feature(job, titles)
+    assert job.manual_pause is True
+    assert "(title 4, title 7)" in caplog.text
+    caplog.clear()
+    other = _job(status=JobStatus.AWAITING_REVIEW, disc_type=DiscType.BLURAY)
+    identify_flow._hold_a_guessed_main_feature(other, [])
+    assert not other.manual_pause
+    assert caplog.text == ""
 
 
 # --- rip-start carries the scan's minimum title length (#647) ---------------
