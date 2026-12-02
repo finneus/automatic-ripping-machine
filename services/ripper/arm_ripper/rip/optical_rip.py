@@ -146,9 +146,12 @@ class _OpticalRip:
         drive_lost: Callable[[], bool] | None,
         title: int | None = None,
         hash_titles: bool = True,
+        scan_min_length_seconds: int | None = None,
     ) -> None:
         self._device_path = device_path
         self._title = title
+        # The minimum the scan listed titles with: a single-title rip numbers its titles under it (see rip_disc).
+        self._scan_min_length_seconds = scan_min_length_seconds
         self._output_dir = output_dir
         self._track_by_index = track_by_index
         self._eligible = eligible
@@ -300,6 +303,7 @@ class _OpticalRip:
                 hash_outputs=False,
                 stop=self._stop,
                 title=self._title,
+                title_numbering_minlength_seconds=self._scan_min_length_seconds,
             )
             self._timing.finished()
             _delete_skipped_outputs(self._output_dir, self._eligible, self._skipped)
@@ -405,6 +409,7 @@ async def rip_optical(
     drive_lost: Callable[[], bool] | None = None,
     hash_titles: bool = True,
     per_title: bool = False,
+    scan_min_length_seconds: int | None = None,
 ) -> None:
     """Single-invocation DVD/BD rip with per-title attribution. `hash_titles=False` reports each title without a
     sha256 instead of re-reading it.
@@ -474,6 +479,7 @@ async def rip_optical(
             stop=stop,
             drive_lost=drive_lost,
             hash_titles=hash_titles,
+            scan_min_length_seconds=scan_min_length_seconds,
         )
         return
     await _OpticalRip(
@@ -490,6 +496,7 @@ async def rip_optical(
         drive_lost=drive_lost,
         title=title,
         hash_titles=hash_titles,
+        scan_min_length_seconds=scan_min_length_seconds,
     ).run()
 
 
@@ -507,6 +514,7 @@ async def _rip_each_title(
     stop: asyncio.Event | None,
     drive_lost: Callable[[], bool] | None,
     hash_titles: bool = True,
+    scan_min_length_seconds: int | None = None,
 ) -> None:
     """One `mkv … <title>` per unsettled eligible title, each into `output_dir/title-NN`, in source order.
 
@@ -534,6 +542,7 @@ async def _rip_each_title(
             drive_lost=drive_lost,
             title=idx,
             hash_titles=hash_titles,
+            scan_min_length_seconds=scan_min_length_seconds,
         ).run()
     for idx, track in track_by_index.items():
         if idx in skipped or idx in eligible:

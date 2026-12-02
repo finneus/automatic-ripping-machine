@@ -65,6 +65,7 @@ async def rip_all(
     drive_lost: Callable[[], bool] | None = None,
     hash_titles: bool = True,
     per_title: bool = False,
+    scan_min_length_seconds: int | None = None,
 ) -> None:
     """Rip every track in `tracks` and invoke the lifecycle callbacks.
 
@@ -76,7 +77,8 @@ async def rip_all(
     A resume passes every track so the `mkv all` output positions still line
     up, and the skipped tracks get no callbacks (their new files are deleted).
     `per_title` (a resume's choice, see `resume_plan`) rips only the unsettled
-    titles instead, one invocation each.
+    titles instead, one invocation each. `scan_min_length_seconds` is the
+    minimum the scan listed titles with; a single-title rip numbers under it.
 
     Per disc_type:
     - DVD / BD: one `makemkvcon mkv ... all` invocation for the whole
@@ -115,6 +117,7 @@ async def rip_all(
             drive_lost=drive_lost,
             hash_titles=hash_titles,
             per_title=per_title,
+            scan_min_length_seconds=scan_min_length_seconds,
         )
         return
 

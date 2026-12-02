@@ -235,9 +235,11 @@ def _stub_rip_disc(
         hash_outputs: bool = True,
         stop: Any | None = None,
         title: int | None = None,
+        title_numbering_minlength_seconds: int | None = None,
     ) -> RipDiscResult:
         if captured is not None:
             captured["title"] = title
+            captured["title_numbering_minlength_seconds"] = title_numbering_minlength_seconds
             captured["hash_outputs"] = hash_outputs
             captured["device_path"] = device_path
             captured["output_dir"] = output_dir
@@ -2111,6 +2113,34 @@ async def test_rip_all_rips_the_one_kept_title_on_its_own(monkeypatch, tmp_path)
     assert captured["eligible_source_indexes"] == [1]
     assert started == ["trk_1"]
     assert done == [("trk_1", True, None)]
+
+
+@pytest.mark.parametrize("per_title", [False, True], ids=["one-kept-title", "resume-per-title"])
+async def test_rip_all_numbers_a_single_title_under_the_scans_minimum(monkeypatch, tmp_path, per_title):
+    fake_result = RipDiscResult(
+        overall_error=None,
+        titles={1: RipResult(ok=True, output_path=tmp_path / "Disc_t01.mkv", size_bytes=10)},
+    )
+    captured: dict[str, Any] = {}
+    _stub_rip_disc(monkeypatch, fake_result, captured=captured, fire_per_title_start=False)
+
+    async def ignore(*_a: Any) -> None:
+        return None
+
+    await rip_all(
+        disc_type=DiscType.BLURAY,
+        device_path="/dev/sr0",
+        tracks=[_track(0, excluded=True), _track(1)],
+        output_dir=tmp_path,
+        on_track_start=ignore,
+        on_track_done=ignore,
+        min_length_seconds=600,
+        per_title=per_title,
+        scan_min_length_seconds=1100,
+    )
+
+    assert captured["title"] == 1
+    assert captured["title_numbering_minlength_seconds"] == 1100
 
 
 async def test_rip_all_names_the_main_feature_when_only_it_was_selected(monkeypatch, tmp_path):
