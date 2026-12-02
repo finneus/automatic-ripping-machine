@@ -638,6 +638,10 @@ export type ConfigUpdateRequest = {
      */
     max_parallel_iso_rips?: number | null;
     /**
+     * Min Title Length Seconds
+     */
+    min_title_length_seconds?: number | null;
+    /**
      * Transcode Enabled
      */
     transcode_enabled?: boolean | null;
@@ -687,6 +691,8 @@ export type ConfigUpdateRequest = {
     preferred_audio_languages?: Array<string> | null;
     on_previously_ripped?: PreviouslyRippedAction | null;
     default_retention_policy?: RetentionPolicy | null;
+    miss_media_type?: MissMediaType | null;
+    miss_titles_kept?: MissTitlesKept | null;
     /**
      * Notifications Enabled
      */
@@ -784,6 +790,14 @@ export type ConfigView = {
      */
     max_parallel_iso_rips: number;
     /**
+     * Min Title Length Seconds
+     */
+    min_title_length_seconds: number;
+    /**
+     * Default Scan Timeout Seconds
+     */
+    default_scan_timeout_seconds: number;
+    /**
      * Transcode Enabled
      */
     transcode_enabled: boolean;
@@ -836,6 +850,8 @@ export type ConfigView = {
      */
     preferred_audio_languages: Array<string>;
     on_previously_ripped: PreviouslyRippedAction;
+    miss_media_type: MissMediaType;
+    miss_titles_kept: MissTitlesKept;
     default_retention_policy: RetentionPolicy;
     /**
      * Notification Apprise Urls
@@ -904,9 +920,87 @@ export type ConfigView = {
 };
 
 /**
+ * ContainerEnvView
+ */
+export type ContainerEnvView = {
+    /**
+     * Key
+     */
+    key: string;
+    /**
+     * Value
+     */
+    value: string | null;
+    /**
+     * Secret
+     */
+    secret: boolean;
+};
+
+/**
  * ContainerFormat
  */
 export type ContainerFormat = 'mkv' | 'mp4' | 'webm' | 'flac' | 'mp3' | 'ogg' | 'iso' | 'none';
+
+/**
+ * ContainerMountView
+ */
+export type ContainerMountView = {
+    /**
+     * Host
+     */
+    host: string;
+    /**
+     * Container
+     */
+    container: string;
+    /**
+     * Mode
+     */
+    mode: string;
+};
+
+/**
+ * ContainerView
+ */
+export type ContainerView = {
+    /**
+     * Kind
+     */
+    kind: 'ripper' | 'transcode';
+    /**
+     * Label
+     */
+    label: string;
+    /**
+     * State
+     */
+    state: string | null;
+    /**
+     * Image
+     */
+    image: string;
+    /**
+     * Network
+     */
+    network: string | null;
+    /**
+     * Docker Host
+     */
+    docker_host: string | null;
+    /**
+     * Mounts
+     */
+    mounts: Array<ContainerMountView>;
+    /**
+     * Devices
+     */
+    devices: Array<string>;
+    /**
+     * Env
+     */
+    env: Array<ContainerEnvView>;
+};
 
 /**
  * DiagnosticDetail
@@ -1141,13 +1235,13 @@ export type Drive = {
      */
     uhd_capable?: boolean | null;
     /**
-     * Prescan Cache Mb
-     */
-    prescan_cache_mb?: number | null;
-    /**
      * Prescan Timeout
      */
     prescan_timeout?: number | null;
+    /**
+     * Prescan Cache Mb
+     */
+    prescan_cache_mb?: number | null;
     /**
      * Prescan Retries
      */
@@ -1374,21 +1468,9 @@ export type DriveUpdateRequest = {
      */
     uhd_capable?: boolean | null;
     /**
-     * Prescan Cache Mb
-     */
-    prescan_cache_mb?: number | null;
-    /**
      * Prescan Timeout
      */
     prescan_timeout?: number | null;
-    /**
-     * Prescan Retries
-     */
-    prescan_retries?: number | null;
-    /**
-     * Disc Enum Timeout
-     */
-    disc_enum_timeout?: number | null;
 };
 
 /**
@@ -1435,21 +1517,9 @@ export type DriveView = {
      */
     uhd_capable: boolean | null;
     /**
-     * Prescan Cache Mb
-     */
-    prescan_cache_mb: number | null;
-    /**
      * Prescan Timeout
      */
     prescan_timeout: number | null;
-    /**
-     * Prescan Retries
-     */
-    prescan_retries: number | null;
-    /**
-     * Disc Enum Timeout
-     */
-    disc_enum_timeout: number | null;
     /**
      * Created At
      */
@@ -1550,6 +1620,85 @@ export type EncoderAvailabilityView = {
      * Reason
      */
     reason: string | null;
+};
+
+/**
+ * EnvEffectiveView
+ *
+ * The live value of a setting that its env var only seeds.
+ */
+export type EnvEffectiveView = {
+    /**
+     * Value
+     */
+    value: string;
+    /**
+     * Setting Key
+     */
+    setting_key: string | null;
+    /**
+     * Tab
+     */
+    tab: string;
+};
+
+/**
+ * EnvGroupView
+ */
+export type EnvGroupView = {
+    /**
+     * Name
+     */
+    name: string;
+    /**
+     * Vars
+     */
+    vars: Array<EnvVarView>;
+};
+
+/**
+ * EnvVarView
+ */
+export type EnvVarView = {
+    /**
+     * Key
+     */
+    key: string;
+    /**
+     * Value
+     */
+    value: string | null;
+    /**
+     * Secret
+     */
+    secret: boolean;
+    /**
+     * Is Set
+     */
+    is_set: boolean;
+    /**
+     * Source
+     */
+    source: 'env' | 'default';
+    effective?: EnvEffectiveView | null;
+};
+
+/**
+ * EnvironmentSummary
+ */
+export type EnvironmentSummary = {
+    /**
+     * Host Paths Set
+     */
+    host_paths_set: boolean | null;
+    /**
+     * Transcode Capable
+     */
+    transcode_capable: boolean;
+    /**
+     * Gpus
+     */
+    gpus: Array<string>;
 };
 
 /**
@@ -2687,6 +2836,10 @@ export type JobFlags = {
      * Rerip Allowed
      */
     rerip_allowed?: boolean;
+    /**
+     * Blocked Miss
+     */
+    blocked_miss?: boolean;
     [key: string]: unknown;
 };
 
@@ -3426,6 +3579,21 @@ export type MetadataSearchResponse = {
 };
 
 /**
+ * MissMediaType
+ *
+ * The media type a DVD or Blu-ray that misses identification starts with.
+ */
+export type MissMediaType = 'movie' | 'tv';
+
+/**
+ * MissTitlesKept
+ *
+ * Which titles an unidentified disc keeps: every title, or what the routed
+ * session's rip preset would keep.
+ */
+export type MissTitlesKept = 'all' | 'preset';
+
+/**
  * MkdirRequest
  */
 export type MkdirRequest = {
@@ -3482,6 +3650,48 @@ export type MusicMeta = {
      */
     tracks?: Array<MusicTrackMeta>;
     [key: string]: unknown;
+};
+
+/**
+ * MusicTags
+ *
+ * The tags a music track's encoded file carries, from the job's stored
+ * MusicBrainz identity. Every field is optional: an unknown one is left
+ * out of the file rather than written empty.
+ */
+export type MusicTags = {
+    /**
+     * Artist
+     */
+    artist?: string | null;
+    /**
+     * Album
+     */
+    album?: string | null;
+    /**
+     * Title
+     */
+    title?: string | null;
+    /**
+     * Year
+     */
+    year?: number | null;
+    /**
+     * Disc Number
+     */
+    disc_number?: number | null;
+    /**
+     * Track Number
+     */
+    track_number?: number | null;
+    /**
+     * Track Total
+     */
+    track_total?: number | null;
+    /**
+     * Musicbrainz Release Id
+     */
+    musicbrainz_release_id?: string | null;
 };
 
 /**
@@ -4102,7 +4312,8 @@ export type RegisterTranscoderRequest = {
  * `raw_input_path` is the absolute path the transcoder should read from
  * (`/raw/<job>/title_tNN.mkv` for video, `/raw/<job>/track_NN.wav` for
  * audio, `/raw/<job>/dump.iso` for data). `media_root` plus the task's
- * `output_path` is where the final file lands.
+ * `output_path` is where the final file lands. `music_tags` is set for a
+ * music job's track only.
  */
 export type RegisterTranscoderResponse = {
     task: TranscodeTaskView;
@@ -4117,6 +4328,7 @@ export type RegisterTranscoderResponse = {
      * Media Root
      */
     media_root: string;
+    music_tags?: MusicTags | null;
 };
 
 /**
@@ -4450,6 +4662,10 @@ export type RipStartResponse = {
      */
     min_length_seconds?: number | null;
     resume_policy?: ResumePolicy;
+    /**
+     * Min Title Length Seconds
+     */
+    min_title_length_seconds?: number | null;
 };
 
 /**
@@ -4486,9 +4702,13 @@ export type RipperConfigView = {
      */
     manual_wait_seconds?: number;
     /**
+     * Min Title Length Seconds
+     */
+    min_title_length_seconds?: number;
+    /**
      * Scan Timeout Seconds
      */
-    scan_timeout_seconds?: number | null;
+    scan_timeout_seconds?: number;
 };
 
 /**
@@ -4536,6 +4756,10 @@ export type ScanResult = {
      */
     fingerprints?: Array<DiscFingerprintInput>;
     bd_meta?: BdDiscMeta | null;
+    /**
+     * Min Title Length Seconds
+     */
+    min_title_length_seconds?: number | null;
     /**
      * Raw
      */
@@ -5386,6 +5610,25 @@ export type SystemDiagnosticsResponse = {
 };
 
 /**
+ * SystemEnvironmentResponse
+ */
+export type SystemEnvironmentResponse = {
+    /**
+     * Version
+     */
+    version: string;
+    summary: EnvironmentSummary;
+    /**
+     * Groups
+     */
+    groups: Array<EnvGroupView>;
+    /**
+     * Containers
+     */
+    containers: Array<ContainerView>;
+};
+
+/**
  * SystemResourcesResponse
  */
 export type SystemResourcesResponse = {
@@ -5469,6 +5712,10 @@ export type TrackClaim = {
      */
     title?: string | null;
     /**
+     * Edition
+     */
+    edition?: string | null;
+    /**
      * Season
      */
     season?: number | null;
@@ -5521,6 +5768,10 @@ export type TrackEditRequest = {
      */
     year?: number | null;
     /**
+     * Edition
+     */
+    edition?: string | null;
+    /**
      * Imdb Id
      */
     imdb_id?: string | null;
@@ -5556,7 +5807,7 @@ export type TrackEditRequest = {
     /**
      * Revert Fields
      */
-    revert_fields?: Array<'role' | 'title' | 'season' | 'episode_number' | 'episode_number_end' | 'episode_name' | 'custom_filename' | 'excluded'>;
+    revert_fields?: Array<'role' | 'title' | 'edition' | 'season' | 'episode_number' | 'episode_number_end' | 'episode_name' | 'custom_filename' | 'excluded'>;
 };
 
 /**
@@ -8583,6 +8834,34 @@ export type RegisterApiTranscoderRegisterPostResponses = {
 
 export type RegisterApiTranscoderRegisterPostResponse = RegisterApiTranscoderRegisterPostResponses[keyof RegisterApiTranscoderRegisterPostResponses];
 
+export type CoverArtApiTranscoderTasksTaskIdCoverArtGetData = {
+    body?: never;
+    path: {
+        /**
+         * Task Id
+         */
+        task_id: string;
+    };
+    query?: never;
+    url: '/api/transcoder/tasks/{task_id}/cover-art';
+};
+
+export type CoverArtApiTranscoderTasksTaskIdCoverArtGetErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type CoverArtApiTranscoderTasksTaskIdCoverArtGetError = CoverArtApiTranscoderTasksTaskIdCoverArtGetErrors[keyof CoverArtApiTranscoderTasksTaskIdCoverArtGetErrors];
+
+export type CoverArtApiTranscoderTasksTaskIdCoverArtGetResponses = {
+    /**
+     * Successful Response
+     */
+    200: unknown;
+};
+
 export type ClaimApiTranscoderTasksTaskIdClaimPostData = {
     body?: never;
     headers?: {
@@ -10451,6 +10730,22 @@ export type SystemVersionApiSystemVersionGetResponses = {
 };
 
 export type SystemVersionApiSystemVersionGetResponse = SystemVersionApiSystemVersionGetResponses[keyof SystemVersionApiSystemVersionGetResponses];
+
+export type EnvironmentApiSystemEnvironmentGetData = {
+    body?: never;
+    path?: never;
+    query?: never;
+    url: '/api/system/environment';
+};
+
+export type EnvironmentApiSystemEnvironmentGetResponses = {
+    /**
+     * Successful Response
+     */
+    200: SystemEnvironmentResponse;
+};
+
+export type EnvironmentApiSystemEnvironmentGetResponse = EnvironmentApiSystemEnvironmentGetResponses[keyof EnvironmentApiSystemEnvironmentGetResponses];
 
 export type ThediscdbRefreshNowApiSystemThediscdbRefreshPostData = {
     body?: never;

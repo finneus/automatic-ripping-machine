@@ -321,7 +321,15 @@ class HeldJobView(BaseModel):
 
 
 TrackRevertField = Literal[
-    "role", "title", "season", "episode_number", "episode_number_end", "episode_name", "custom_filename", "excluded"
+    "role",
+    "title",
+    "edition",
+    "season",
+    "episode_number",
+    "episode_number_end",
+    "episode_name",
+    "custom_filename",
+    "excluded",
 ]
 
 
@@ -337,6 +345,7 @@ class TrackEditRequest(BaseModel):
     track_id: str
     title: str | None = None
     year: int | None = None
+    edition: str | None = None
     imdb_id: str | None = None
     poster_url: str | None = None
     role: TrackRole | None = None
@@ -437,14 +446,16 @@ class RipStartResponse(BaseModel):
     rip_preset_id: str
     tracks: list[TrackView]
     # Per-rip `--minlength` override resolved from the Session's
-    # `overrides_json["min_length_seconds"]`. None means "use the
-    # ripper's host-side baseline" (`ARM_MIN_LENGTH_SECONDS`, default
-    # 600). Surfaced here so the ripper doesn't have to read Session
-    # state itself.
+    # `overrides_json["min_length_seconds"]`. None means no override.
+    # Surfaced here so the ripper doesn't have to read Session state itself.
     min_length_seconds: int | None = None
     # How a resume of this rip reads the disc again (after a restart, or when
     # the drive drops off the bus and comes back). From backend settings.
     resume_policy: ResumePolicy = Field(default_factory=ResumePolicy)
+    # The minimum title length the disc's scan listed titles with (the
+    # configured setting for an older scan). The rip never goes below it, so
+    # it writes no title the scan did not list. None from an older backend.
+    min_title_length_seconds: int | None = None
 
 
 # The one definition of apply/fan-out skip reasons — the backend engine
