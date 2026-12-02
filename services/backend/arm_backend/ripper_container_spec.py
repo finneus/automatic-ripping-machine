@@ -24,6 +24,13 @@ VIRTUAL_LABEL_KEY = "arm.virtual"
 SPEC_HASH_LABEL_KEY = "arm.spec_hash"
 _DEVICE_CGROUP_RULES = ["b 11:* rmw", "c 21:* rmw"]  # sr* block + sg* char majors
 _HOST_DISK_MOUNT = "/host-disk"
+# MakeMKV keeps what it downloads (the keys of every UHD disc it has opened, the SDF it consumed) in
+# ~/.MakeMKV/_private_data.tar. In the container's writable layer that went with every recreate (an image update, a
+# changed ARM_RIPPER_* setting), and the next UHD disc paid its slow first scan again, which can overrun the scan
+# timeout. A named volume per ripper keeps the folder. One per ripper, because two makemkvcon writing one
+# _private_data.tar would corrupt it. Docker seeds a new volume from the image's folder; the key, keydb and SDF
+# refreshes keep it current from then on.
+_MAKEMKV_HOME = "/home/arm/.MakeMKV"
 # Optical-only env: a virtual (ISO) ripper has no device, no /dev/disk and no cdrom group.
 _OPTICAL_ONLY_ENV = ("ARM_DRIVE_DEV", "ARM_HOST_DISK_ROOT", "ARM_DRIVE_BY_ID", "CDROM_GID")
 
@@ -31,6 +38,7 @@ _OPTICAL_ONLY_ENV = ("ARM_DRIVE_DEV", "ARM_HOST_DISK_ROOT", "ARM_DRIVE_BY_ID", "
 _TUNABLE_ENV: dict[str, str] = {
     "ARM_RIPPER_POLL_INTERVAL_SECONDS": "POLL_INTERVAL_SECONDS",
     "ARM_RIPPER_MIN_LENGTH_SECONDS": "ARM_MIN_LENGTH_SECONDS",
+    "ARM_RIPPER_HASH_TITLES": "ARM_HASH_TITLES",
     "ARM_RIPPER_MAKEMKV_KEYCHECK_INTERVAL_SECONDS": "MAKEMKV_KEYCHECK_INTERVAL_SECONDS",
     "ARM_RIPPER_NOT_READY_REARM_POLLS": "ARM_NOT_READY_REARM_POLLS",
     "ARM_RIPPER_OPTICAL_SR_MAX": "ARM_OPTICAL_SR_MAX",
@@ -69,6 +77,11 @@ def container_name(drive: Drive) -> str:
     return f"arm-ripper-{serial_slug}-{drive.id[-6:].lower()}"
 
 
+def makemkv_volume_name(container: str) -> str:
+    """The named volume that holds the ripper `container`'s ~/.MakeMKV across recreates."""
+    return f"{container}-makemkv"
+
+
 def ripper_volume_pairs(settings: Settings) -> list[tuple[str, str, str]]:
     """(host, bind, mode) per mount. A list, not a dict: unset host paths are
     all "" and would collapse as dict keys."""
@@ -103,6 +116,7 @@ def container_spec(settings: Settings, drive: Drive) -> dict[str, Any]:
         if value:
             env[env_name] = value
     volumes = {host: {"bind": bind, "mode": mode} for host, bind, mode in ripper_volume_pairs(settings)}
+    volumes[makemkv_volume_name(name)] = {"bind": _MAKEMKV_HOME, "mode": "rw"}
     spec: dict[str, Any] = {
         "image": s.ARM_RIPPER_IMAGE,
         "name": name,
