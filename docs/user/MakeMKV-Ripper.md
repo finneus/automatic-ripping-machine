@@ -58,6 +58,10 @@ Useful asymmetry to remember while debugging:
 
 If a fresh-host BD/UHD smoke fails with `MSG:5021` but DVD smokes pass on the same stack, the binary is expired and the only fix is upstream. If both DVD and BD fail, the key is wrong or `settings.conf` isn't being read — see the verify step above.
 
+## Several drives: each makemkvcon stays on its own drive
+
+Every `makemkvcon` run (the scan's `info`, the rip's `mkv`, the `backup`) passes `--noscan`, so it reads only the source it was given. Without it MakeMKV probes every optical drive the container can see when it starts, and a probe of a drive that another ripper is reading can block for minutes: the scan of a disc in an idle drive then runs into its time limit while the other drive rips. The switch is MakeMKV's own ("don't access any media during disc scan").
+
 ## What the install scripts do
 
 - [services/ripper/install/install_makemkv.sh](https://github.com/automatic-ripping-machine/automatic-ripping-machine/blob/main/services/ripper/install/install_makemkv.sh) — port of v2's `temp_install_makemkv.sh` (itself derived from tianon/dockerfiles). Scrapes the current MakeMKV version, fetches the GPG-signed `sha256sums.txt`, downloads `makemkv-oss` and `makemkv-bin` tarballs, verifies both, builds OSS, accepts the bin EULA, installs to `/usr/local`. Runs only in the build stage of the Dockerfile; the runtime image just copies the resulting binary and shared libraries.
