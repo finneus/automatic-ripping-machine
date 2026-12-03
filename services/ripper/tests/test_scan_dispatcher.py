@@ -14,7 +14,7 @@ os.environ.setdefault("ARM_SERVICE_TOKEN", "test-token")
 import arm_ripper.scan.dispatcher as scan_dispatcher  # noqa: E402
 from arm_common import DiscType  # noqa: E402
 from arm_common.schemas import ScanResult, ScanTitle  # noqa: E402
-from arm_ripper.scan.makemkv import ScanError  # noqa: E402
+from arm_ripper.scan.makemkv import ScanError, ScanTimeoutError  # noqa: E402
 
 _TITLE = ScanTitle(index=0, duration_seconds=3600)
 
@@ -135,3 +135,24 @@ async def test_an_untitled_disc_without_a_data_label_is_unknown(monkeypatch: pyt
 
     assert result.disc_type == DiscType.UNKNOWN
     assert result.volume_label == "MKV_LABEL"
+
+
+async def test_a_timed_out_makemkv_scan_is_not_replaced_by_the_fallback_probes(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A timed-out MakeMKV scan never finished reading the disc: the CD and data probes would describe the disc as
+    data with no titles (or read a disc swapped in meanwhile), so the timeout reaches the caller instead."""
+    timeout = ScanTimeoutError("makemkvcon timed out after 300.0s")
+    probed: list[str] = []
+
+    async def _probe(_p: str) -> ScanResult | None:
+        probed.append(_p)
+        return ScanResult(disc_type=DiscType.DATA, volume_label="OTHER_DISC")
+
+    _patch(monkeypatch, makemkv=[timeout])
+    monkeypatch.setattr(scan_dispatcher, "scan_cd", _probe)
+    monkeypatch.setattr(scan_dispatcher, "scan_data", _probe)
+
+    with pytest.raises(ScanTimeoutError) as excinfo:
+        await scan_dispatcher.scan("/dev/sr0", 120)
+
+    assert excinfo.value is timeout
+    assert probed == []

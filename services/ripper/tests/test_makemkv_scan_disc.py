@@ -21,6 +21,7 @@ from arm_ripper.scan.disc_probe import DiscProbe  # noqa: E402
 from arm_ripper.scan.makemkv import (
     MakemkvBinaryExpiredError,
     ScanError,
+    ScanTimeoutError,
     _fingerprints,
     _InfoRun,
     _raise_for_failure,
@@ -117,7 +118,7 @@ async def test_timeout_kills_reaps_and_suppresses_cause(monkeypatch: pytest.Monk
     proc = _Proc(_HangingStream())
     _spawn(monkeypatch, proc)
 
-    with pytest.raises(ScanError) as excinfo:
+    with pytest.raises(ScanTimeoutError) as excinfo:
         await scan_disc("/dev/sr0", 120, timeout_seconds=0.05)
 
     assert str(excinfo.value) == "makemkvcon timed out after 0.05s"

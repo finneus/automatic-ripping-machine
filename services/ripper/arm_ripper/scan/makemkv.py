@@ -24,6 +24,10 @@ class ScanError(Exception):
     pass
 
 
+class ScanTimeoutError(ScanError):
+    """makemkvcon did not finish reading the disc within the scan timeout."""
+
+
 class MakemkvBinaryExpiredError(ScanError):
     """Distinct subtype so callers / operators can match this specifically
     and route to the upstream-blocked playbook instead of a generic retry."""
@@ -102,7 +106,7 @@ class _InfoRun(NamedTuple):
 async def _run_info(device_path: str, min_title_length_seconds: int, timeout_seconds: float) -> _InfoRun:
     """Run `makemkvcon info` on the device, killed after `timeout_seconds`.
 
-    Raises ScanError when makemkvcon is not on PATH or times out.
+    Raises ScanError when makemkvcon is not on PATH, ScanTimeoutError when it times out.
     """
     cmd = [
         "makemkvcon",
@@ -129,7 +133,7 @@ async def _run_info(device_path: str, min_title_length_seconds: int, timeout_sec
     except asyncio.TimeoutError:
         proc.kill()
         await proc.wait()
-        raise ScanError(f"makemkvcon timed out after {timeout_seconds}s") from None
+        raise ScanTimeoutError(f"makemkvcon timed out after {timeout_seconds}s") from None
 
     await proc.wait()
     return _InfoRun(stdout, stderr, expired, proc.returncode)
