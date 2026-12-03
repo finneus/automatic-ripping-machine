@@ -12,6 +12,8 @@ import re
 import unicodedata
 from dataclasses import dataclass
 
+from arm_backend.metadata.volume_label import names_no_title
+
 _WORD_NUMBERS = {
     "one": 1,
     "two": 2,
@@ -47,31 +49,6 @@ _BRACKETED_MARKER_RE = re.compile(
 _SKU_RE = re.compile(r" {0,4}\bSKU\d*\b", re.IGNORECASE)
 _ASPECT_RE = re.compile(r"\b16[xX]9\b")
 _BLURAY_SUFFIXES = (" - Blu-rayTM", " Blu-rayTM", " - BLU-RAYTM", " - BLU-RAY", " - Blu-ray", " Blu-ray", " BLU-RAY")
-# Names that only say what the disc is. Authoring templates leave "Blu-ray" as the BDMT disc name, and a search for
-# it finds whatever film has the words in its title ("... Live Blu-ray"). Compared with everything but a-z0-9 removed.
-_FORMAT_ONLY_NAMES = frozenset(
-    {
-        "bluray",
-        "bluraydisc",
-        "bluraytm",
-        "bluray3d",
-        "3dbluray",
-        "4kbluray",
-        "4kuhd",
-        "4kultrahd",
-        "4kultrahdbluray",
-        "bd",
-        "bdrom",
-        "bdmv",
-        "uhd",
-        "uhdbluray",
-        "ultrahd",
-        "ultrahdbluray",
-        "disc",
-        "untitled",
-        "notitle",
-    }
-)
 # Postgres columns backing season/disc_number/disc_total are int4; a garbage
 # volume label with an absurd digit run must not 500 the identify request.
 _SEASON_MAX = 999
@@ -160,15 +137,10 @@ def _tidy_title(s: str) -> str:
     return re.sub(r"\s+", " ", s.replace("-", " ")).strip().rstrip(" :,").lower()
 
 
-def _format_only(title: str) -> bool:
-    """True when the tidied title is only a disc-format word ("blu ray", "uhd"), which names no film."""
-    return re.sub(r"[^a-z0-9]", "", title) in _FORMAT_ONLY_NAMES
-
-
 def _search_title(s: str) -> str:
     """The tidied search title, or "" when it only names the disc format."""
     title = _tidy_title(s)
-    return "" if _format_only(title) else title
+    return "" if names_no_title(title) else title
 
 
 def parse_label(raw: str) -> LabelHints:
