@@ -78,8 +78,8 @@ NOTABLE_EVENT_TYPES: frozenset[str] = NOTIFIABLE_EVENT_TYPES | DEFAULT_INBOX_EVE
 
 async def _unsent_events(db: AsyncSession) -> Sequence[Event]:
     """Every notable event not yet notified, oldest first."""
-    # Filter on notified_at in SQL: the events table is never pruned,
-    # so loading every notable event each tick grows with history.
+    # Filter on notified_at in SQL: a tick reads the undelivered events,
+    # not the whole event history the table keeps (event_retention).
     return (
         (
             await db.execute(
