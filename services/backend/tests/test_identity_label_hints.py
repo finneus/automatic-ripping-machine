@@ -8,7 +8,7 @@ from arm_common.schemas import ScanResult
 
 from arm_backend.identity.sources.base import JobContext
 from arm_backend.identity.sources.label_hints import LABEL
-from arm_backend.identity.sources.label_parser import LabelHints, parse_label
+from arm_backend.identity.sources.label_parser import LabelHints, names_no_title, parse_label
 
 NOW = datetime(2026, 9, 28, tzinfo=timezone.utc)
 
@@ -212,3 +212,11 @@ def test_parse_label_keeps_titles_that_contain_format_words(raw: str, title: str
 
 def test_parse_label_format_only_name_keeps_its_markers() -> None:
     assert parse_label("BLU_RAY_S2_D3") == LabelHints("", 2, 3, None)
+
+
+@pytest.mark.parametrize(
+    ("text", "names_none"),
+    [("LOGICAL VOLUME ID", True), ("logical_volume_id", True), ("Blu-ray", True), ("Logical Volume", False)],
+)
+def test_names_no_title(text: str, names_none: bool):
+    assert names_no_title(text) is names_none

@@ -21,43 +21,6 @@ _BLURAY_BRANDING_RE = re.compile(r"[\s_\-]*blu[\s_\-]?ray(?:\s*(?:tm|™))?", re
 # `_BD` (Blu-ray Disc) token, mirroring the `_NTSC` treatment.
 _BD_TOKEN_RE = re.compile(r"_BD(?=[_.\s\-]|$)", re.IGNORECASE)
 
-# Names that only say what the disc is, or that an authoring tool left in place of one. Templates leave "Blu-ray" as
-# the BDMT disc name and `LOGICAL_VOLUME_ID` or `DVD_VIDEO` as the volume label, and a search for them finds whatever
-# film has the words in its title ("... Live Blu-ray"). Compared with everything but a-z0-9 removed.
-NO_TITLE_NAMES = frozenset(
-    {
-        "bluray",
-        "bluraydisc",
-        "bluraytm",
-        "bluray3d",
-        "3dbluray",
-        "4kbluray",
-        "4kuhd",
-        "4kultrahd",
-        "4kultrahdbluray",
-        "bd",
-        "bdrom",
-        "bdmv",
-        "uhd",
-        "uhdbluray",
-        "ultrahd",
-        "ultrahdbluray",
-        "disc",
-        "untitled",
-        "notitle",
-        "logicalvolumeid",
-        "volumeid",
-        "dvdvideo",
-        "dvdvolume",
-        "newvolume",
-    }
-)
-
-
-def names_no_title(text: str) -> bool:
-    """True when `text` is only a name from `NO_TITLE_NAMES` ("Blu-ray", "uhd"), which names no film."""
-    return re.sub(r"[^a-z0-9]", "", text.lower()) in NO_TITLE_NAMES
-
 
 def normalize_volume_label(label: str) -> tuple[str, int | None]:
     # Fold compatibility glyphs WITHOUT dropping non-ASCII: NFKC turns
