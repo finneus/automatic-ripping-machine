@@ -106,6 +106,10 @@ class Settings(BaseSettings):
     # table for unsent notifiable events and fire Apprise.
     ARM_NOTIFICATION_DISPATCH_INTERVAL_SECONDS: int = 5
 
+    # Days an `events` row is kept; a daily pass removes older ones, except
+    # notable events not yet delivered. 0 keeps every event.
+    ARM_EVENT_RETENTION_DAYS: int = 90
+
     # Public URL of the image Apprise attaches to outbound notifications
     # (e.g. the Discord avatar / embed thumbnail). MUST be reachable by the
     # notification service (Discord/Slack fetch it server-side), so a LAN-only

@@ -119,6 +119,7 @@ ENV_REGISTRY: dict[str, EnvVarMeta] = {
         "ARM_LOG_PER_FILE_HARD_CAP",
         "ARM_LOG_ZIP_PER_ENTRY_LINE_CAP",
         "ARM_LOG_ZIP_PER_ENTRY_BYTE_CAP",
+        "ARM_EVENT_RETENTION_DAYS",
     ),
     **_group(
         "IDs",

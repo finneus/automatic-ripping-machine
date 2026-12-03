@@ -207,7 +207,9 @@ Append-only event log. Every typed event the system emits lands here. The `Notif
 - `session_application_id` (FK, nullable)
 - `payload_json` (jsonb)
 
-Retention: 90 days by default, trimmed by a Backend background task.
+- `notified_at` (timestamptz, nullable — set once the notification dispatcher delivered a notable event)
+
+Retention: `ARM_EVENT_RETENTION_DAYS` (90 by default; 0 keeps every event). The Backend's `event_retention` task removes older rows at start-up and then daily, except notable events the notification dispatcher has not delivered yet. Inbox and dispatch-log rows keep their copy (`event_id` is `SET NULL`).
 
 ## Entity relationship summary
 

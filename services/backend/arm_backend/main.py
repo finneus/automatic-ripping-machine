@@ -72,6 +72,7 @@ from arm_backend.http_log_redaction import install_http_log_redaction
 from arm_backend.notifications.apprise_log_redaction import install_apprise_log_redaction
 from arm_backend.seeders import run_seeders
 from arm_backend.thediscdb_schedule import thediscdb_refresh_loop
+from arm_backend.event_retention import event_retention_loop
 from arm_backend.transcode_dispatcher import TranscodeDispatcher, set_active_dispatcher
 from arm_backend.utils import ensure_roots, default_roots
 from arm_backend.ws import WSHub
@@ -148,6 +149,7 @@ class _BackendServices:
 
     _thediscdb_refresh_task: asyncio.Task[None]
     _release_check_task: asyncio.Task[None]
+    _event_retention_task: asyncio.Task[None]
     _dispatcher_task: asyncio.Task[None]
     _iso_watchdog_task: asyncio.Task[None] | None
     _notification_task: asyncio.Task[None]
@@ -180,6 +182,8 @@ class _BackendServices:
         self._start_thediscdb()
 
         self._start_release_check()
+
+        self._start_event_retention()
 
         # GPU inventory — seed the gpus table from ARM_GPUS only when empty
         # (DB-authoritative thereafter). Runs before the dispatcher starts.
@@ -240,6 +244,7 @@ class _BackendServices:
         self._shutdown_steps = [
             ("thediscdb refresh", self._stop_thediscdb_refresh),
             ("release check", self._stop_release_check),
+            ("event retention", self._stop_event_retention),
             ("disk refresher", self._stop_disk_refresher),
             ("log tailer", self._stop_log_tailer),
             ("drive scanner", self._stop_drive_scanner),
@@ -279,6 +284,12 @@ class _BackendServices:
         """Start the six-hourly latest-release check the version endpoint reads."""
         self._release_check_task = asyncio.create_task(
             release_check.release_check_loop(self._app.state.http, release_check.release_repo())
+        )
+
+    def _start_event_retention(self) -> None:
+        """Start the daily trim of the events table to ARM_EVENT_RETENTION_DAYS."""
+        self._event_retention_task = asyncio.create_task(
+            event_retention_loop(SessionLocal, settings.ARM_EVENT_RETENTION_DAYS)
         )
 
     def _build_transcode_dispatcher(self) -> TranscodeDispatcher:
@@ -444,6 +455,9 @@ class _BackendServices:
 
     async def _stop_release_check(self) -> None:
         await _cancel_loop(self._release_check_task)
+
+    async def _stop_event_retention(self) -> None:
+        await _cancel_loop(self._event_retention_task)
 
     async def _stop_disk_refresher(self) -> None:
         self._disk_refresher.stop()

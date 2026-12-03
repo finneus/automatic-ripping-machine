@@ -6,7 +6,8 @@ sometimes `select(Model.id, Model.field)` with `.all()`. This fake keys rows by
 the SQLAlchemy `Select` AST. It also evaluates `.is_(None)` / `.is_not(None)`
 (and `== False` style boolean constants), `.limit(n)`, and `func.count()` with
 an optional `group_by(...)`, so routes can push those filters into SQL instead
-of scanning whole tables in Python.
+of scanning whole tables in Python. A Core `delete(Model).where(...)` removes
+the matching rows and reports their number as `rowcount`.
 """
 
 from __future__ import annotations
@@ -14,7 +15,7 @@ from __future__ import annotations
 from typing import Any
 from unittest.mock import MagicMock
 
-from sqlalchemy.sql import Select, Update
+from sqlalchemy.sql import Delete, Select, Update
 from sqlalchemy.sql.elements import BinaryExpression, False_, Null, True_
 from sqlalchemy.sql.functions import count as _count_fn
 
@@ -64,13 +65,13 @@ def _matches(row: Any, filters: list[BinaryExpression]) -> bool:
         op_name = getattr(clause, "operator", None)
         op_repr = getattr(op_name, "__name__", "") if op_name else ""
         actual = getattr(row, col_name, None)
-        if op_repr == "in_op":
-            # `in_(...)` collapses the list into a single BindParameter whose
-            # `.value` is the list itself.
+        if op_repr in ("in_op", "not_in_op"):
+            # `in_(...)` / `not_in(...)` collapse the list into a single
+            # BindParameter whose `.value` is the list itself.
             collection = getattr(right, "value", None)
-            if not isinstance(collection, (list, tuple, set)):
+            if not isinstance(collection, (list, tuple, set, frozenset)):
                 return False
-            if actual not in collection:
+            if (actual in collection) != (op_repr == "in_op"):
                 return False
         elif op_repr in ("is_", "is_not"):
             values = _extract_values(right)
@@ -141,7 +142,8 @@ def _apply_order(rows: list[Any], stmt: Select) -> list[Any]:
 
 
 class _Result:
-    def __init__(self, rows: list[Any], scalar_columns: list[str] | None = None) -> None:
+    def __init__(self, rows: list[Any], scalar_columns: list[str] | None = None, rowcount: int = 0) -> None:
+        self.rowcount = rowcount
         self.rows = rows
         self.scalar_columns = scalar_columns
 
@@ -236,6 +238,15 @@ class FakeSession:
         self.rows.setdefault(tbl, [])
         self.rows[tbl] = [r for r in self.rows[tbl] if r is not obj]
 
+    def _delete_matching(self, stmt: Delete) -> _Result:
+        """Core DELETE: drop every row the WHERE matches and report how many went."""
+        filters = _all_filters(stmt)  # type: ignore[arg-type]
+        table = stmt.table.name  # type: ignore[attr-defined]
+        kept = [r for r in self.rows.get(table, []) if not _matches(r, filters)]
+        removed = len(self.rows.get(table, [])) - len(kept)
+        self.rows[table] = kept
+        return _Result([], rowcount=removed)
+
     async def commit(self) -> None:
         self.call_log.append("commit")
         if self.commit_raises is not None:
@@ -270,6 +281,8 @@ class FakeSession:
                     for column, value in stmt._values.items():  # type: ignore[union-attr]
                         setattr(row, column.key if hasattr(column, "key") else str(column), value.value)
             return _Result([])
+        if isinstance(stmt, Delete):
+            return self._delete_matching(stmt)
         if not isinstance(stmt, Select):
             return _Result([])
 
