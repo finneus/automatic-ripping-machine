@@ -181,7 +181,19 @@ def test_label_source_disc_marker_still_emits_title() -> None:
 
 @pytest.mark.parametrize(
     "raw",
-    ["Blu-ray", "BLU-RAY", "Blu-ray™", "Blu-ray Disc", "BD-ROM", "BDMV", "UHD Blu-ray", "4K Ultra HD", "Untitled"],
+    [
+        "Blu-ray",
+        "BLU-RAY",
+        "Blu-ray™",
+        "Blu-ray Disc",
+        "BD-ROM",
+        "BDMV",
+        "UHD Blu-ray",
+        "4K Ultra HD",
+        "Untitled",
+        "LOGICAL_VOLUME_ID",
+        "DVD_VIDEO",
+    ],
 )
 def test_parse_label_format_only_name_has_no_title(raw: str) -> None:
     """A name that only says what the disc is ("Blu-ray", left in by the authoring

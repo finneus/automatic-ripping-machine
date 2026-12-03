@@ -5,7 +5,7 @@ import pytest
 import respx
 
 from arm_backend.metadata.dispatcher import MetadataDispatcher
-from arm_backend.metadata.volume_label import normalize_volume_label
+from arm_backend.metadata.volume_label import names_no_title, normalize_volume_label
 from arm_common import Config, DiscType
 from arm_common.schemas import ScanResult
 
@@ -762,6 +762,41 @@ async def test_label_candidate_searched_when_the_label_hint_is_enabled():
         cfg = _config(disc_hint_sources=["bd_title", "label"], movie_sources=["tmdb"], episode_sources=["tmdb"])
         assert await dispatcher.identify(scan, cfg) is None
     assert searched == ["movie:HEAT", "tv:HEAT"]
+
+
+@pytest.mark.parametrize("label", ["LOGICAL_VOLUME_ID", "DVD_VIDEO", "VOLUME_ID", "NEW_VOLUME"])
+async def test_a_label_that_names_no_film_is_not_searched(label: str):
+    """An authoring tool's placeholder label names no film; only the hint title is searched."""
+    searched: list[str] = []
+
+    class Tmdb:
+        id = "tmdb"
+        media_types = frozenset({"movie", "tv"})
+        requires_key = None
+
+        def configured(self, cfg):
+            return None
+
+        async def search_title(self, cfg, kind, title, year):
+            searched.append(f"{kind}:{title}")
+            return None
+
+    async with httpx.AsyncClient() as client:
+        dispatcher = MetadataDispatcher(client, sources={"tmdb": Tmdb()})
+        scan = ScanResult(disc_type=DiscType.BLURAY, volume_label=label)
+        cfg = _config(disc_hint_sources=["bd_title", "label"], movie_sources=["tmdb"], episode_sources=["tmdb"])
+        assert await dispatcher.identify(scan, cfg) is None
+        assert searched == []
+        assert await dispatcher.identify(scan, cfg, title_hint="Heat") is None
+    assert searched == ["movie:Heat", "tv:Heat"]
+
+
+@pytest.mark.parametrize(
+    ("text", "names_none"),
+    [("LOGICAL VOLUME ID", True), ("logical_volume_id", True), ("Blu-ray", True), ("Logical Volume", False)],
+)
+def test_names_no_title(text: str, names_none: bool):
+    assert names_no_title(text) is names_none
 
 
 @respx.mock

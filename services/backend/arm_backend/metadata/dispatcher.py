@@ -15,7 +15,7 @@ from arm_backend.metadata.musicbrainz import TOC_NOT_FOUND
 from arm_backend.metadata.source_selection import fingerprint_sources, online_source_ids, sources_for
 from arm_backend.metadata.sources import Kind, OnlineSource, build_online_sources, capability
 from arm_backend.metadata.tmdb import TMDBClient
-from arm_backend.metadata.volume_label import normalize_volume_label
+from arm_backend.metadata.volume_label import names_no_title, normalize_volume_label
 from arm_common import Config, DiscType
 from arm_common.schemas import ScanResult
 
@@ -89,7 +89,9 @@ def _search_candidates(
         # the year.
         if without_year := _HINT_YEAR_SUFFIX_RE.sub("", hint).rstrip(" :,"):
             candidates.append((without_year, label_year, title_hint_is_tv))
-    if label_title and label_enabled:
+    # A label that names no film (`LOGICAL_VOLUME_ID`, `BLURAY`) is not searched: the search finds a film with
+    # those words in its title.
+    if label_title and label_enabled and not names_no_title(label_title):
         candidates.append((label_title, label_year, False))
     return candidates
 

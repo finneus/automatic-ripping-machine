@@ -21,8 +21,9 @@ _BLURAY_BRANDING_RE = re.compile(r"[\s_\-]*blu[\s_\-]?ray(?:\s*(?:tm|™))?", re
 # `_BD` (Blu-ray Disc) token, mirroring the `_NTSC` treatment.
 _BD_TOKEN_RE = re.compile(r"_BD(?=[_.\s\-]|$)", re.IGNORECASE)
 
-# Names that only say what the disc is. Authoring templates leave "Blu-ray" as the BDMT disc name, and a search for
-# it finds whatever film has the words in its title ("... Live Blu-ray"). Compared with everything but a-z0-9 removed.
+# Names that only say what the disc is, or that an authoring tool left in place of one. Templates leave "Blu-ray" as
+# the BDMT disc name and `LOGICAL_VOLUME_ID` or `DVD_VIDEO` as the volume label, and a search for them finds whatever
+# film has the words in its title ("... Live Blu-ray"). Compared with everything but a-z0-9 removed.
 NO_TITLE_NAMES = frozenset(
     {
         "bluray",
@@ -44,6 +45,11 @@ NO_TITLE_NAMES = frozenset(
         "disc",
         "untitled",
         "notitle",
+        "logicalvolumeid",
+        "volumeid",
+        "dvdvideo",
+        "dvdvolume",
+        "newvolume",
     }
 )
 
