@@ -133,6 +133,15 @@ async def _load_signing_key() -> bytes:
         return cfg.session_signing_key
 
 
+async def _cancel_loop(task: asyncio.Task[None]) -> None:
+    """Cancel a background loop that only stops by cancellation, and wait up to 10 s for it to end."""
+    task.cancel()
+    try:
+        await asyncio.wait_for(task, timeout=10.0)
+    except TimeoutError, asyncio.CancelledError:  # cancellation is the expected path
+        pass
+
+
 class _BackendServices:
     """The backend's long-running services: `start` brings them up in boot
     order and `stop` runs their shutdown steps in order."""
@@ -431,18 +440,10 @@ class _BackendServices:
         self._app.state.disk_refresher = self._disk_refresher
 
     async def _stop_thediscdb_refresh(self) -> None:
-        self._thediscdb_refresh_task.cancel()
-        try:
-            await asyncio.wait_for(self._thediscdb_refresh_task, timeout=10.0)
-        except TimeoutError, asyncio.CancelledError:  # cancellation is the expected path
-            pass
+        await _cancel_loop(self._thediscdb_refresh_task)
 
     async def _stop_release_check(self) -> None:
-        self._release_check_task.cancel()
-        try:
-            await asyncio.wait_for(self._release_check_task, timeout=10.0)
-        except TimeoutError, asyncio.CancelledError:  # cancellation is the expected path
-            pass
+        await _cancel_loop(self._release_check_task)
 
     async def _stop_disk_refresher(self) -> None:
         self._disk_refresher.stop()
