@@ -12,7 +12,43 @@ import re
 import unicodedata
 from dataclasses import dataclass
 
-from arm_backend.metadata.volume_label import names_no_title
+# Names that only say what the disc is, or that an authoring tool left in place of one. Templates leave "Blu-ray" as
+# the BDMT disc name and `LOGICAL_VOLUME_ID` or `DVD_VIDEO` as the volume label, and a search for them finds whatever
+# film has the words in its title ("... Live Blu-ray"). Compared with everything but a-z0-9 removed.
+NO_TITLE_NAMES = frozenset(
+    {
+        "bluray",
+        "bluraydisc",
+        "bluraytm",
+        "bluray3d",
+        "3dbluray",
+        "4kbluray",
+        "4kuhd",
+        "4kultrahd",
+        "4kultrahdbluray",
+        "bd",
+        "bdrom",
+        "bdmv",
+        "uhd",
+        "uhdbluray",
+        "ultrahd",
+        "ultrahdbluray",
+        "disc",
+        "untitled",
+        "notitle",
+        "logicalvolumeid",
+        "volumeid",
+        "dvdvideo",
+        "dvdvolume",
+        "newvolume",
+    }
+)
+
+
+def names_no_title(text: str) -> bool:
+    """True when `text` is only a name from `NO_TITLE_NAMES` ("Blu-ray", "uhd"), which names no film."""
+    return re.sub(r"[^a-z0-9]", "", text.lower()) in NO_TITLE_NAMES
+
 
 _WORD_NUMBERS = {
     "one": 1,

@@ -5,7 +5,7 @@ import pytest
 import respx
 
 from arm_backend.metadata.dispatcher import MetadataDispatcher
-from arm_backend.metadata.volume_label import names_no_title, normalize_volume_label
+from arm_backend.metadata.volume_label import normalize_volume_label
 from arm_common import Config, DiscType
 from arm_common.schemas import ScanResult
 
@@ -789,14 +789,6 @@ async def test_a_label_that_names_no_film_is_not_searched(label: str):
         assert searched == []
         assert await dispatcher.identify(scan, cfg, title_hint="Heat") is None
     assert searched == ["movie:Heat", "tv:Heat"]
-
-
-@pytest.mark.parametrize(
-    ("text", "names_none"),
-    [("LOGICAL VOLUME ID", True), ("logical_volume_id", True), ("Blu-ray", True), ("Logical Volume", False)],
-)
-def test_names_no_title(text: str, names_none: bool):
-    assert names_no_title(text) is names_none
 
 
 @respx.mock

@@ -8,6 +8,7 @@ from typing import Any, Literal
 
 import httpx
 
+from arm_backend.identity.sources.label_parser import names_no_title
 from arm_backend.identity.sources.registry import hint_sources_setting
 from arm_backend.metadata.base import LookupError, MetadataResult
 from arm_backend.metadata.label_acronym import INITIALS_CANDIDATES, spells_initials, unexplained_initials
@@ -15,7 +16,7 @@ from arm_backend.metadata.musicbrainz import TOC_NOT_FOUND
 from arm_backend.metadata.source_selection import fingerprint_sources, online_source_ids, sources_for
 from arm_backend.metadata.sources import Kind, OnlineSource, build_online_sources, capability
 from arm_backend.metadata.tmdb import TMDBClient
-from arm_backend.metadata.volume_label import names_no_title, normalize_volume_label
+from arm_backend.metadata.volume_label import normalize_volume_label
 from arm_common import Config, DiscType
 from arm_common.schemas import ScanResult
 
