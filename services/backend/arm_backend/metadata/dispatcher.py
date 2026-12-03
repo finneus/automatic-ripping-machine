@@ -10,6 +10,7 @@ import httpx
 
 from arm_backend.identity.sources.registry import hint_sources_setting
 from arm_backend.metadata.base import LookupError, MetadataResult
+from arm_backend.metadata.label_acronym import INITIALS_CANDIDATES, spells_initials, unexplained_initials
 from arm_backend.metadata.musicbrainz import TOC_NOT_FOUND
 from arm_backend.metadata.source_selection import fingerprint_sources, online_source_ids, sources_for
 from arm_backend.metadata.sources import Kind, OnlineSource, build_online_sources, capability
@@ -91,6 +92,13 @@ def _search_candidates(
     if label_title and label_enabled:
         candidates.append((label_title, label_year, False))
     return candidates
+
+
+async def _first_spelling(
+    candidates: Awaitable[list[MetadataResult]], base: str, initials: str
+) -> MetadataResult | None:
+    """The first of the awaited candidates whose title spells `initials` after `base`; None when none does."""
+    return next((c for c in await candidates if spells_initials(c.title, base, initials)), None)
 
 
 def _main_feature_seconds(scan: ScanResult) -> int | None:
@@ -257,8 +265,33 @@ class MetadataDispatcher:
     async def _search_kind(
         self, title: str, year: int | None, cfg: Config, kind: Kind, runtime: int | None = None
     ) -> MetadataResult | None:
-        """One kind: every enabled source for it, in the operator's order. `runtime` (the disc's main-feature
-        length) lets a source that can break a same-title movie tie by runtime do so."""
+        """One kind: the title search, and for a movie whose title ends in initials the hit does not explain
+        (`THE_HOBBIT_DOS_EXT`), the film those initials spell, which beats the title search's hit."""
+        hit = await self._search_title(title, year, cfg, kind, runtime)
+        split = unexplained_initials(title, hit.title if hit is not None else None) if kind == "movie" else None
+        if split is None:
+            return hit
+        return await self._search_initials(*split, cfg) or hit
+
+    async def _search_initials(self, base: str, initials: str, cfg: Config) -> MetadataResult | None:
+        """The first movie found for `base` whose title spells `initials` after it, from every enabled source that
+        lists candidates; None when no candidate spells them."""
+        for source in self._walk(cfg, "movie", "title", base):
+            candidates = capability(source, "search_candidates")
+            if candidates is None:
+                continue
+            listed = candidates(cfg, "movie", base, limit=INITIALS_CANDIDATES)
+            spelled = _first_spelling(listed, base, initials)
+            hit = await self._call(source.id, spelled, step="title", kind="movie", detail=f"{base} [{initials}]")
+            if hit is not None:
+                return hit
+        return None
+
+    async def _search_title(
+        self, title: str, year: int | None, cfg: Config, kind: Kind, runtime: int | None
+    ) -> MetadataResult | None:
+        """One kind: every enabled source for it, in the operator's order; the first hit wins. `runtime` (the disc's
+        main-feature length) lets a source that can break a same-title movie tie by runtime do so."""
         for source in self._walk(cfg, kind, "title", title):
             call = _title_search(source, cfg, kind, title, year, runtime)
             if call is None:
