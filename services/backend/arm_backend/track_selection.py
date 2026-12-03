@@ -8,6 +8,12 @@ MAIN_FEATURE_MIN_SECONDS = 45 * 60
 # Titles this close to the longest are variants of the film: a UHD can carry it once per language group.
 MAIN_FEATURE_TIE_SECONDS = 60
 ALL_TRACKS_MIN_SECONDS = 60
+# A scan that read nothing off the disc leaves its type unknown; identifying such a job by hand gives the rip nothing
+# to select from.
+UNREADABLE_DISC = (
+    "the scan read no titles from this disc (it may be dirty, or this drive could not read it); "
+    "clean it or try it in another drive, then rip it again"
+)
 # MakeMKV's comment on the film of a disc whose decoy playlists it sorted out (it needs the disc's Java for that).
 MAKEMKV_MAIN_FEATURE_COMMENT = "FPL_MainFeature"
 
@@ -209,7 +215,8 @@ def select_tracks(
         return _select_video(scan, rip_preset, job_id, preferred_audio_languages, reference_segment_maps)
     if scan.disc_type == DiscType.CD:
         return _select_audio(scan, rip_preset, job_id)
-    raise TrackSelectionError(f"cannot select tracks for disc_type={scan.disc_type}")
+    # A DATA disc is dumped whole above, so only an UNKNOWN one (nothing read) is left.
+    raise TrackSelectionError(UNREADABLE_DISC)
 
 
 def select_tracks_for_review(
