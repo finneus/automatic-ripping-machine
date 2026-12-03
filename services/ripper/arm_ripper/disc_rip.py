@@ -136,6 +136,7 @@ class DiscRip:
         )
         self._hash_titles = hash_titles
         self._min_length_seconds = rip_min_length_seconds(rip_start.min_length_seconds, floor)
+        self._scan_min_length_seconds = floor
         self._rip_path = device_path
         self._rip_dir = self._output_dir
         self._skip: set[str] = {t.id for t in settled}
@@ -302,6 +303,7 @@ class DiscRip:
                 drive_lost=(functools.partial(self._drive_gone, self._rip_path) if self._resumable else None),
                 hash_titles=self._hash_titles,
                 per_title=self._per_title,
+                scan_min_length_seconds=self._scan_min_length_seconds,
             )
         finally:
             if watcher is not None:
