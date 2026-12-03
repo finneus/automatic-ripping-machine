@@ -27,6 +27,7 @@ _BIBLIOGRAPHIC_TO_TERMINOLOGICAL = {
     "tib": "bod",
     "wel": "cym",
 }
+_TERMINOLOGICAL_TO_BIBLIOGRAPHIC = {term: bib for bib, term in _BIBLIOGRAPHIC_TO_TERMINOLOGICAL.items()}
 
 # The audio languages the settings offer, terminological code -> name.
 AUDIO_LANGUAGE_LABELS = {
@@ -56,6 +57,14 @@ def terminological(code: str) -> str:
     """The lowercase terminological ISO 639-2 code for `code` (a bibliographic one is mapped, any other kept)."""
     lowered = code.strip().lower()
     return _BIBLIOGRAPHIC_TO_TERMINOLOGICAL.get(lowered, lowered)
+
+
+def language_codes(code: str) -> list[str]:
+    """Every ISO 639-2 code of the language `code` names, terminological first (`deu`, `ger`); one code when both
+    are the same (`eng`). A tool that names languages in either form matches on these."""
+    term = terminological(code)
+    bib = _TERMINOLOGICAL_TO_BIBLIOGRAPHIC.get(term)
+    return [term] if bib is None else [term, bib]
 
 
 def preferred_languages(values: list[str] | None) -> list[str]:
