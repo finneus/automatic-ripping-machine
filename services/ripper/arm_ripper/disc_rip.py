@@ -10,6 +10,7 @@ from arm_common.schemas import RipStartResponse, TrackView
 from arm_ripper.backend_retry import BackendRetry
 from arm_ripper.drive_handle import DriveHandle
 from arm_ripper.makemkv_minlength import rip_min_length_seconds
+from arm_ripper.makemkv_languages import write_track_languages
 from arm_ripper.drive_poll import DriveErrorKind, DriveState, classify_drive_error, read_drive_status
 from arm_ripper.eject import Ejector
 from arm_ripper.rip import RipResult, rip_all
@@ -118,6 +119,7 @@ class DiscRip:
         self._tracks = list(rip_start.tracks)
         self._resumable = _resumable(disc_type, device_path, self._tracks)
         self._resume_policy = rip_start.resume_policy
+        self._track_languages = rip_start.track_languages
         self._lost = asyncio.Event()
         # Track ids whose title the lost drive left unfinished, and the files
         # of every title that finished (kept across a resume). A rip resumed
@@ -262,6 +264,7 @@ class DiscRip:
     async def run(self) -> None:
         """Rip the disc through its resumes, then finish it."""
         self._output_dir.mkdir(parents=True, exist_ok=True)
+        write_track_languages(self._track_languages)
         if self._skip:
             self._prepare_restart_resume()
         while True:

@@ -4654,6 +4654,21 @@ def test_resume_returns_the_minimum_the_scan_listed_titles_with() -> None:
     assert _floor_of(db, "resume") == 45
 
 
+@pytest.mark.parametrize("endpoint", ["rip-start", "resume"])
+def test_rip_start_and_resume_name_the_preferred_languages_as_track_languages(endpoint: str) -> None:
+    """The ripper keeps audio and subtitles in these languages (MakeMKV's selection string)."""
+    db = FakeSession()
+    db.rows["drives"] = [_drive()]
+    db.rows["config"] = [_config()]
+    db.rows["config"][0].preferred_audio_languages = ["ger", "eng"]
+    db.rows["jobs"] = [_job(status=JobStatus.RIPPING)]
+    db.rows["tracks"] = [_track("trk_1", status=TrackStatus.QUEUED)]
+    with TestClient(_make_app(db)) as client:
+        r = client.post(f"/api/ripper/jobs/job_01JZXR7K3M5Q8N4VWA00000001/{endpoint}", headers=_OWNER_HEADERS)
+    assert r.status_code == 200, r.text
+    assert r.json()["track_languages"] == ["deu", "eng"]
+
+
 # --- job log context ----------------------------------------------------------
 
 _JOB_ID = "job_01JZXR7K3M5Q8N4VWA00000001"

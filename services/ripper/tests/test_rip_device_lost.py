@@ -90,10 +90,20 @@ def env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> dict[str, Any]:
         ejected.append(device_path)
 
     monkeypatch.setattr(eject_module.Ejector, "eject", _eject)
+    # MakeMKV's settings file is the host's own: record the track languages instead of writing them.
+    languages: list[list[str]] = []
+    monkeypatch.setattr(disc_rip_module, "write_track_languages", lambda langs: languages.append(list(langs)))
     handle = DriveHandle("/dev/sr0")
     client = _Client()
     controller = JobController(client, "drv_x", device_path=handle)  # type: ignore[arg-type]
-    return {"handle": handle, "client": client, "controller": controller, "ejected": ejected, "raw": tmp_path / _JOB}
+    return {
+        "handle": handle,
+        "client": client,
+        "controller": controller,
+        "ejected": ejected,
+        "raw": tmp_path / _JOB,
+        "languages": languages,
+    }
 
 
 def _script(monkeypatch: pytest.MonkeyPatch, passes: list[Any]) -> list[dict[str, Any]]:
@@ -331,6 +341,28 @@ async def _run_one_pass(
         device_path="/dev/sr0",
         rip_start=RipStartResponse(job_id=_JOB, rip_preset_id="rpr", tracks=tracks),
     )
+
+
+async def test_the_rip_writes_its_track_languages_before_makemkvcon_runs(
+    monkeypatch: pytest.MonkeyPatch, env: dict[str, Any]
+) -> None:
+    """The languages rip-start names reach MakeMKV's settings before the first pass reads the disc."""
+    track = _track(0)
+    seen_at_pass: list[list[list[str]]] = []
+
+    async def one(**kw: Any) -> None:
+        seen_at_pass.append(list(env["languages"]))
+        await _ok(kw, track, "Disc_t00.mkv")
+
+    _script(monkeypatch, [one])
+    await env["controller"]._execute_rip(
+        job_id=_JOB,
+        disc_type=DiscType.BLURAY,
+        device_path="/dev/sr0",
+        rip_start=RipStartResponse(job_id=_JOB, rip_preset_id="rpr", tracks=[track], track_languages=["eng", "deu"]),
+    )
+    assert seen_at_pass == [[["eng", "deu"]]]
+    assert env["languages"] == [["eng", "deu"]]
 
 
 async def test_a_finished_title_reports_every_result_field(

@@ -456,6 +456,10 @@ class RipStartResponse(BaseModel):
     # configured setting for an older scan). The rip never goes below it, so
     # it writes no title the scan did not list. None from an older backend.
     min_title_length_seconds: int | None = None
+    # The languages whose audio and subtitle tracks the rip keeps (terminological
+    # ISO 639-2 codes, first one first). Empty keeps MakeMKV's default selection:
+    # no preferred languages, an archive preset, a CD, or an older backend.
+    track_languages: list[str] = Field(default_factory=list)
 
 
 # The one definition of apply/fan-out skip reasons — the backend engine

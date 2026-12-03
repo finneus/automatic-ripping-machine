@@ -32,7 +32,7 @@ from arm_backend.identity.pipeline import resolve_job
 from arm_backend.identity.proposals import record_preset
 from arm_backend.identity.stage_runner import EpisodeStageRunner
 from arm_backend.routers._deps import get_hub, get_stage_runner
-from arm_backend.audio_preference import preferred_audio_languages
+from arm_backend.audio_preference import preferred_audio_languages, rip_track_languages
 from arm_backend.main_feature_reference import reference_segment_maps
 from arm_backend.min_title_length import env_min_title_length_seconds, min_title_length_seconds
 from arm_backend.rip_outcome import kept_tracks, rip_outcome_counts
@@ -487,6 +487,7 @@ async def _rip_start_response(
             per_title_max_remaining_pct=settings.ARM_RESUME_PER_TITLE_MAX_REMAINING_PCT,
         ),
         min_title_length_seconds=await _title_length_floor(session, job),
+        track_languages=await rip_track_languages(session, preset_id, job.disc_type),
     )
 
 

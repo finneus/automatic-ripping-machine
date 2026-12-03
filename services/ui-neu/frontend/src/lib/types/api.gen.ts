@@ -4666,6 +4666,10 @@ export type RipStartResponse = {
      * Min Title Length Seconds
      */
     min_title_length_seconds?: number | null;
+    /**
+     * Track Languages
+     */
+    track_languages?: Array<string>;
 };
 
 /**

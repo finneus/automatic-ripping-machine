@@ -287,7 +287,8 @@ CONFIG_FIELD_META: list[ConfigFieldMeta] = [
         help="When a disc holds the film several times at the same length (one per language group), the main "
         "feature is the one with these audio languages, in this order; between variants with the same audio, the one "
         "MakeMKV marks with the first of these languages (its opening text and credits). With none ticked, the "
-        "variant with the most audio languages wins.",
+        "variant with the most audio languages wins. The rip also keeps only audio and subtitle tracks in these "
+        "languages (plus untagged audio and a disc's only audio track); with none ticked it keeps MakeMKV's default.",
         type="ranked",
         editable=True,
         enum_values=list(AUDIO_LANGUAGE_LABELS),

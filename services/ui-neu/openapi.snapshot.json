@@ -16620,6 +16620,13 @@
               }
             ],
             "title": "Min Title Length Seconds"
+          },
+          "track_languages": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Track Languages"
           }
         },
         "type": "object",

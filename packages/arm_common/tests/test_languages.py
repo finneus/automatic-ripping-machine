@@ -1,6 +1,6 @@
 import pytest
 
-from arm_common.languages import AUDIO_LANGUAGE_LABELS, preferred_languages, terminological
+from arm_common.languages import AUDIO_LANGUAGE_LABELS, language_codes, preferred_languages, terminological
 
 
 @pytest.mark.parametrize(
@@ -22,3 +22,10 @@ def test_preferred_languages_of_nothing_is_empty() -> None:
 
 def test_every_offered_language_is_a_terminological_code() -> None:
     assert all(terminological(code) == code for code in AUDIO_LANGUAGE_LABELS)
+
+
+@pytest.mark.parametrize(
+    ("code", "expected"), [("deu", ["deu", "ger"]), ("GER", ["deu", "ger"]), ("fra", ["fra", "fre"]), ("eng", ["eng"])]
+)
+def test_language_codes_lists_both_iso_639_2_forms(code: str, expected: list[str]) -> None:
+    assert language_codes(code) == expected
