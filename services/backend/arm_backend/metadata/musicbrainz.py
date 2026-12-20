@@ -414,7 +414,7 @@ def _extract_tracks(medium: dict[str, Any] | None, disc_number: int) -> list[dic
             continue
         entry: dict[str, Any] = {"title": title}
         position = raw.get("position")
-        if isinstance(position, str) and position.isdigit():
+        if isinstance(position, str) and position.isdecimal():
             entry["position"] = int(position)
         elif isinstance(position, int):
             entry["position"] = position
