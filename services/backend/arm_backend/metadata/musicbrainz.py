@@ -215,14 +215,12 @@ class MusicBrainzClient:
             raise LookupError("musicbrainz release missing title")
         year_val = year_from(body.get("date") or "")
         artist = _join_artist_credit(body.get("artist-credit") or [])
-        media = body.get("media") or []
+        media = _object_entries(body.get("media"))
         tracks: list[dict[str, Any]] = []
         for i, medium in enumerate(media):
             tracks.extend(_extract_tracks(medium, _disc_number(medium, i + 1)))
-        label_info = body.get("label-info") or []
-        catalog_number = None
-        if label_info and isinstance(label_info[0], dict):
-            catalog_number = label_info[0].get("catalog-number")
+        label_info = _object_entries(body.get("label-info"))
+        catalog_number = label_info[0].get("catalog-number") if label_info else None
         fmt = _first_medium_format(media)
         payload: dict[str, Any] = {
             "artist": artist,
@@ -271,6 +269,13 @@ class MusicBrainzClient:
             if result is not None:
                 results.append(result)
         return results
+
+
+def _object_entries(value: Any) -> list[dict[str, Any]]:
+    """The dict entries of a MusicBrainz list field; anything that is not a list reads as empty."""
+    if not isinstance(value, list):
+        return []
+    return [entry for entry in value if isinstance(entry, dict)]
 
 
 def _first_medium_format(media: list[Any]) -> Any:

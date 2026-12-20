@@ -1034,6 +1034,39 @@ async def test_get_release_success(http_client):
     assert result.payload["tracks"] == [{"title": "Speak to Me", "position": 1, "length_ms": None, "disc_number": 1}]
 
 
+@pytest.mark.parametrize(
+    ("media", "label_info"),
+    [({}, {}), ("CD", "PCS 7088"), ({"tracks": []}, {"catalog-number": "PCS 7088"})],
+)
+@respx.mock
+async def test_get_release_media_and_label_info_not_lists_read_as_empty(http_client, media, label_info):
+    respx.get("https://musicbrainz.org/ws/2/release/mbid-odd").mock(
+        return_value=httpx.Response(
+            200, json={"id": "mbid-odd", "title": "Odd", "media": media, "label-info": label_info}
+        )
+    )
+    p = (await MusicBrainzClient("armv3", http_client).get_release("mbid-odd")).payload
+    assert (p["tracks"], p["catalog_number"], p["format"], p["disc_count"]) == ([], None, None, 0)
+
+
+@respx.mock
+async def test_get_release_skips_media_and_label_info_entries_that_are_not_objects(http_client):
+    respx.get("https://musicbrainz.org/ws/2/release/mbid-mixed").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "id": "mbid-mixed",
+                "title": "Mixed",
+                "label-info": ["junk", {"catalog-number": "CAT 1"}],
+                "media": ["junk", {"format": "CD", "tracks": [{"position": "1", "title": "One"}]}],
+            },
+        )
+    )
+    p = (await MusicBrainzClient("armv3", http_client).get_release("mbid-mixed")).payload
+    assert p["tracks"] == [{"title": "One", "position": 1, "length_ms": None, "disc_number": 1}]
+    assert (p["catalog_number"], p["format"], p["disc_count"]) == ("CAT 1", "CD", 1)
+
+
 @respx.mock
 async def test_get_release_track_position_int_cannot_read_has_no_position(http_client):
     # "²".isdigit() is True but int("²") raises: such a position must give no position, not a ValueError.
