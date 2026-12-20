@@ -5,7 +5,10 @@
 	import { trackToRow, scanTitleToRow, nonEpisode } from '$lib/jobs/review-rows';
 	import { formatTrackDuration } from '$lib/utils/format';
 	import { parseEpisodeNumber } from '$lib/jobs/track-edit';
+	import { INCLUDE_TRACK_HINT } from '$lib/jobs/track-fields';
 	import TrackTitleSearch from '../match/TrackTitleSearch.svelte';
+	import TrackSourceDetails from './TrackSourceDetails.svelte';
+	import { scanTitleAt } from '$lib/jobs/scan-streams';
 	import { isAdmin } from '$lib/stores/auth';
 	interface Props {
 		job: JobView;
@@ -83,6 +86,7 @@
 					<tbody>
 						{#each rows as row (row.trackId ?? `scan-${row.index}`)}
 							{@const trackId = row.trackId}
+							{@const scanTitle = isVideo ? scanTitleAt(scanTitles, row.index) : undefined}
 							<tr class="table-row" data-disabled={row.excluded}>
 								<td class="table-cell mono">{row.index}</td>
 								<td
@@ -105,6 +109,9 @@
 										>
 									{:else}
 										<span class="review-tracks-table-faint">-</span>
+									{/if}
+									{#if scanTitle}
+										<TrackSourceDetails title={scanTitle} />
 									{/if}
 								</td>
 								{#if isTv}
@@ -145,7 +152,7 @@
 											aria-label="Include track {row.index}"
 											checked={!row.excluded}
 											onchange={(e) => handleTrackFieldUpdate(trackId, 'excluded', !e.currentTarget.checked)}
-											title="Include this track in transcode output (the disc still rips in full)"
+											title={INCLUDE_TRACK_HINT}
 										/>
 									{:else if trackId}
 										<span class="review-tracks-table-faint">{row.excluded ? 'Excluded' : 'Included'}</span>

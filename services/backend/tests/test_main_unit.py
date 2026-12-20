@@ -636,6 +636,7 @@ def _stub_boot_except_ripper_and_crash_sweep(
     for name in (
         "_start_thediscdb",
         "_start_release_check",
+        "_start_event_retention",
         "_start_transcode_dispatcher",
         "_start_notifications",
         "_start_log_tailer",
@@ -671,3 +672,27 @@ async def test_start_reconciles_the_rippers_before_the_crash_sweep_and_hands_it_
     await services.start()
 
     assert events == ["ripper reconcile", ("crash sweep", main_mod.SessionLocal, adopted)]
+
+
+async def test_the_event_retention_loop_starts_with_the_setting_and_stops_at_shutdown(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import asyncio
+
+    started: list[tuple[object, int]] = []
+
+    async def _loop(factory: object, retention_days: int) -> None:
+        started.append((factory, retention_days))
+        await asyncio.sleep(3600)
+
+    monkeypatch.setattr(main_mod, "event_retention_loop", _loop)
+    monkeypatch.setattr(main_mod.settings, "ARM_EVENT_RETENTION_DAYS", 30)
+    services = main_mod._BackendServices(SimpleNamespace(state=SimpleNamespace()))  # type: ignore[arg-type]
+
+    services._start_event_retention()
+    await asyncio.sleep(0)
+    task = services._event_retention_task
+    await services._stop_event_retention()
+
+    assert started == [(main_mod.SessionLocal, 30)]
+    assert task.cancelled()

@@ -1302,6 +1302,38 @@ async def test_scan_retry_propagates_scanerror(monkeypatch):
         await disc_scan_module._scan_with_ready_retry("/dev/sr0", 120)
 
 
+async def test_a_timed_out_scan_is_not_retried_as_not_ready(monkeypatch, caplog):
+    """A scan that hit the timeout already gave the drive the full timeout to become readable: it is not retried
+    with the "data not ready" back-off (5 x 300 s held the drive for ~25 min), and the log says why it ended."""
+    calls = {"scan": 0, "status": 0, "sleep": 0}
+
+    async def _scan(device_path, _min_title_length_seconds, **_options):
+        calls["scan"] += 1
+        raise disc_scan_module.ScanTimeoutError("makemkvcon timed out after 300.0s")
+
+    async def _sleep(_):
+        calls["sleep"] += 1
+
+    def _status(_p):
+        calls["status"] += 1
+        return DriveState.DISC_OK
+
+    monkeypatch.setattr(disc_scan_module.asyncio, "sleep", _sleep)
+    monkeypatch.setattr(disc_scan_module, "scan_disc", _scan)
+    monkeypatch.setattr(disc_scan_module, "read_drive_status", _status)
+
+    with caplog.at_level("ERROR", logger="arm_ripper.job_controller"):
+        out = await disc_scan_module.scan_or_none("/dev/sr0", 120, timeout_seconds=300.0)
+
+    assert out is None
+    assert calls == {"scan": 1, "status": 0, "sleep": 0}
+    assert [r.getMessage() for r in caplog.records] == [
+        "SCAN_TIMED_OUT device=/dev/sr0 err=makemkvcon timed out after 300.0s — MakeMKV did not finish reading "
+        "the disc, so it is not retried; a UHD disc needs MakeMKV's online disc service. Eject and reinsert "
+        "the disc to scan it again"
+    ]
+
+
 async def test_run_command_kill_survives_process_lookup_error(monkeypatch):
     class _DeadProc:
         returncode = None

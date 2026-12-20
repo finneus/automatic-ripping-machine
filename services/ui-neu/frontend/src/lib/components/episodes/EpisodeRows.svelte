@@ -3,6 +3,7 @@
 	// Presentational only - the panel owns the data and the actions.
 	import { type EpisodeRow } from '../../episodes/episode-model';
 	import { SOURCE_LABEL } from '$lib/episodes/sources';
+	import { INCLUDE_TRACK_HINT } from '$lib/jobs/track-fields';
 	import SeasonSelect from './SeasonSelect.svelte';
 
 	interface FileName {
@@ -135,7 +136,7 @@
 			aria-label="Include {row.ref}"
 			checked={!row.excluded}
 			onchange={(e) => onexclude?.(row.trackId, !e.currentTarget.checked)}
-			title="Include this track in transcode output (the disc still rips in full)"
+			title={INCLUDE_TRACK_HINT}
 		/>
 	{:else}
 		<span class="episode-rows-muted">{row.excluded ? 'Excluded' : 'Included'}</span>

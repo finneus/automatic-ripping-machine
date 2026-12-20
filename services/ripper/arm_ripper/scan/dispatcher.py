@@ -5,13 +5,13 @@ from arm_common.schemas import ScanResult
 
 from arm_ripper import iso_extract, prepare
 from arm_ripper.scan.data import scan_data
-from arm_ripper.scan.makemkv import SCAN_TIMEOUT_SECONDS, ScanError, scan_disc as scan_makemkv
+from arm_ripper.scan.makemkv import SCAN_TIMEOUT_SECONDS, ScanError, ScanTimeoutError, scan_disc as scan_makemkv
 from arm_ripper.scan.musicbrainz_disc import scan_cd
 from arm_ripper.source import is_iso_source
 
 logger = logging.getLogger("arm_ripper.scan")
 
-__all__ = ["ScanError", "scan"]
+__all__ = ["ScanError", "ScanTimeoutError", "scan"]
 
 
 async def _scan_extracted(device_path: str, min_title_length_seconds: int, timeout_seconds: float) -> ScanResult | None:
@@ -51,7 +51,8 @@ async def scan(
     device_path: str, min_title_length_seconds: int, *, timeout_seconds: float = SCAN_TIMEOUT_SECONDS
 ) -> ScanResult:
     """Heuristic disc scan: MakeMKV first (listing titles down to `min_title_length_seconds`), fall back to
-    MusicBrainz disc-id, then data.
+    MusicBrainz disc-id, then data. A timed-out MakeMKV scan raises ScanTimeoutError instead: it never finished
+    reading the disc, and the fallbacks would report it as data with no titles.
 
     An ISO ripper reports this as its "preparing" phase (`prepare`, a no-op
     for a physical drive) until the scan is done and identify takes over."""
@@ -65,6 +66,8 @@ async def scan(
 async def _scan(device_path: str, min_title_length_seconds: int, timeout_seconds: float) -> ScanResult:
     try:
         result = await scan_makemkv(device_path, min_title_length_seconds, timeout_seconds=timeout_seconds)
+    except ScanTimeoutError:
+        raise
     except ScanError as e:
         logger.info("makemkv scan failed device=%s err=%s", device_path, e)
         result = None

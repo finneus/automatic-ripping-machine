@@ -10,11 +10,13 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import col, select
 
 from arm_backend import iso_prepare, job_events
+from arm_backend.audio_preference import preferred_audio_languages
 from arm_backend.disc_dedupe import find_previous_rips, find_reusable_job_for_disc
 from arm_backend.metadata import MetadataDispatcher
 from arm_backend.metadata.base import MetadataResult
 from arm_backend.metadata.identity_payload import first_str
 from arm_backend.metadata.dispatcher import DISPATCH_TIMEOUT_SECONDS
+from arm_backend.pause_policy import refuses_new_jobs
 from arm_backend.metadata.volume_label import normalize_volume_label
 from arm_backend.rip_preset_resolution import (
     RipPresetUnavailable,
@@ -39,7 +41,13 @@ from arm_backend.identity.sources.thediscdb import (
 )
 from arm_backend.identity.sources.thediscdb_snapshot import DiscMatch, SnapshotStore
 from arm_backend.identity.stage_runner import EpisodeStageRunner
-from arm_backend.track_selection import DiscBackupNeedsBluray, select_tracks_for_review, select_tracks_on_miss
+from arm_backend.main_feature_reference import reference_segment_maps
+from arm_backend.track_selection import (
+    DiscBackupNeedsBluray,
+    main_feature_guess,
+    select_tracks_for_review,
+    select_tracks_on_miss,
+)
 from arm_backend.ws import WSHub
 from arm_common import (
     Config,
@@ -59,6 +67,7 @@ from arm_common.schemas import (
     with_flags,
     IdentifyRequest,
     ScanResult,
+    ScanTitle,
 )
 
 logger = logging.getLogger("arm_backend.identify_flow")
@@ -96,9 +105,35 @@ async def _persist_tracks(db: AsyncSession, job: Job, select_tracks: Callable[[R
     await db.flush()
 
 
-async def _persist_review_tracks(db: AsyncSession, job: Job, scan: ScanResult) -> None:
-    """Persist the scan's titles as Track rows for the timed review gate."""
-    await _persist_tracks(db, job, lambda preset: select_tracks_for_review(job.id, scan, preset))
+def _hold_a_guessed_main_feature(job: Job, guessed: list[ScanTitle]) -> None:
+    """Pause the review countdown when the main feature was only a guess between equal variants (see
+    `main_feature_guess`): the operator picks one from their details instead of the disc ripping a localised one."""
+    if not guessed:
+        return
+    job.manual_pause = True
+    names = ", ".join(t.source_name or f"title {t.index}" for t in guessed)
+    logger.warning(
+        "main feature: %d same-length variants with nothing to tell them apart (%s); countdown paused, pick one",
+        len(guessed),
+        names,
+        extra={"job_id": job.id},
+    )
+
+
+async def _persist_review_tracks(
+    db: AsyncSession, job: Job, scan: ScanResult, reference: frozenset[str] = frozenset()
+) -> None:
+    """Persist the scan's titles as Track rows for the timed review gate. The main feature among same-length variants
+    follows TheDiscDB's main movie (`reference`), then the preferred audio languages; a pure guess pauses the
+    countdown."""
+    preferred = await preferred_audio_languages(db)
+
+    def select(preset: RipPreset) -> list[Track]:
+        tracks = select_tracks_for_review(job.id, scan, preset, preferred, reference)
+        _hold_a_guessed_main_feature(job, main_feature_guess(scan, preset, preferred, reference))
+        return tracks
+
+    await _persist_tracks(db, job, select)
 
 
 async def _persist_miss_tracks(db: AsyncSession, job: Job, scan: ScanResult, titles_kept: MissTitlesKept) -> None:
@@ -236,7 +271,7 @@ class IdentifyFlow:
         # + PARKS the disc for review (pause only suppresses auto-start at expiry, see
         # below); it does not reject the job. With the gate off, pause keeps its
         # plain meaning: reject new jobs outright.
-        if cfg.ripping_paused and not cfg.hold_for_review:
+        if refuses_new_jobs(cfg):
             raise RippingPausedError()
 
     async def _apply_previously_ripped_policy(self, drive: Drive, cfg: Config, scan: ScanResult) -> Job | None:
@@ -309,6 +344,12 @@ class IdentifyFlow:
             seen_algos.add(algo)
             self.session.add(DiscFingerprint(job_id=job.id, algo=algo, value=fp.value))
         await self.session.flush()
+
+    def _main_feature_reference(self, job: Job) -> frozenset[str]:
+        """TheDiscDB's main-movie segment maps for the job's film, while TheDiscDB is enabled (see
+        `main_feature_reference`)."""
+        store = self.thediscdb_store if self.cfg is not None and self.cfg.thediscdb_enabled else None
+        return reference_segment_maps(store, job)
 
     async def _lookup_thediscdb(self, job: Job, scan: ScanResult) -> DiscMatch | None:
         store = self.thediscdb_store
@@ -511,7 +552,7 @@ class IdentifyFlow:
         if cfg.hold_for_review:
             job.status = JobStatus.AWAITING_REVIEW
             job.wait_start_time = datetime.now(timezone.utc)
-            await _persist_review_tracks(self.session, job, scan)
+            await _persist_review_tracks(self.session, job, scan, self._main_feature_reference(job))
         else:
             job.status = JobStatus.IDENTIFIED
         job_events.log_identified(
@@ -539,7 +580,7 @@ class IdentifyFlow:
         # title/year/poster still reach nothing but the suggestion.
         # result.kind is a subset of MediaType's values by construction.
         job.media_type = MediaType(result.kind)
-        await _persist_review_tracks(self.session, job, scan)
+        await _persist_review_tracks(self.session, job, scan, self._main_feature_reference(job))
         job_events.log_identify_held(job, job_events.held_hit_reason(result.kind, result.title, ambiguous_toc))
 
     def _hit_method(self, result: MetadataResult) -> str:
@@ -605,7 +646,7 @@ class IdentifyFlow:
         # waits for Rip again or Discard. No countdown (wait_start_time
         # stays unset), so the ripper never auto-starts it.
         if job.status != JobStatus.AWAITING_REVIEW:
-            await _persist_review_tracks(self.session, job, scan)
+            await _persist_review_tracks(self.session, job, scan, self._main_feature_reference(job))
         job.status = JobStatus.AWAITING_REVIEW
         job.wait_start_time = None
         self.waits_for_identify = False

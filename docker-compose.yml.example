@@ -70,6 +70,7 @@ services:
       ARM_TRANSCODE_MAX_ATTEMPTS: ${ARM_TRANSCODE_MAX_ATTEMPTS:-3}
       ARM_TRANSCODE_DISPATCH_INTERVAL_SECONDS: ${ARM_TRANSCODE_DISPATCH_INTERVAL_SECONDS:-5}
       ARM_NOTIFICATION_DISPATCH_INTERVAL_SECONDS: ${ARM_NOTIFICATION_DISPATCH_INTERVAL_SECONDS:-5}
+      ARM_EVENT_RETENTION_DAYS: ${ARM_EVENT_RETENTION_DAYS:-90}
       ARM_NOTIFY_IMAGE_URL: ${ARM_NOTIFY_IMAGE_URL:-}
       # Default to the same host paths the bind mounts below resolve to —
       # `${PWD}` is the directory `docker compose` was invoked from, which
@@ -91,6 +92,7 @@ services:
       # manager creates (empty = the ripper's own defaults). See .env.example.
       ARM_RIPPER_POLL_INTERVAL_SECONDS: ${ARM_RIPPER_POLL_INTERVAL_SECONDS:-}
       ARM_RIPPER_MIN_LENGTH_SECONDS: ${ARM_RIPPER_MIN_LENGTH_SECONDS:-}
+      ARM_RIPPER_HASH_TITLES: ${ARM_RIPPER_HASH_TITLES:-}
       ARM_RIPPER_MAKEMKV_KEYCHECK_INTERVAL_SECONDS: ${ARM_RIPPER_MAKEMKV_KEYCHECK_INTERVAL_SECONDS:-}
       ARM_RIPPER_NOT_READY_REARM_POLLS: ${ARM_RIPPER_NOT_READY_REARM_POLLS:-}
       ARM_RIPPER_OPTICAL_SR_MAX: ${ARM_RIPPER_OPTICAL_SR_MAX:-}
@@ -101,6 +103,9 @@ services:
       # injects device access into each ephemeral transcoder. [] => CPU-only.
       ARM_GPUS: ${ARM_GPUS:-[]}
       ARM_RENDER_GID: ${ARM_RENDER_GID:-}
+      # How a resumed rip reads the disc again (see .env.example).
+      ARM_RESUME_MODE: ${ARM_RESUME_MODE:-auto}
+      ARM_RESUME_PER_TITLE_MAX_REMAINING_PCT: ${ARM_RESUME_PER_TITLE_MAX_REMAINING_PCT:-50}
       # NOTE: setting these 4 keys by hand is NOT enough for remote offload —
       # the backend also needs an ssh key mounted at /home/arm/.ssh (ro).
       # `armctl install` adds that volume to its generated host overlay; if

@@ -90,10 +90,20 @@ def env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> dict[str, Any]:
         ejected.append(device_path)
 
     monkeypatch.setattr(eject_module.Ejector, "eject", _eject)
+    # MakeMKV's settings file is the host's own: record the track languages instead of writing them.
+    languages: list[list[str]] = []
+    monkeypatch.setattr(disc_rip_module, "write_track_languages", lambda langs: languages.append(list(langs)))
     handle = DriveHandle("/dev/sr0")
     client = _Client()
     controller = JobController(client, "drv_x", device_path=handle)  # type: ignore[arg-type]
-    return {"handle": handle, "client": client, "controller": controller, "ejected": ejected, "raw": tmp_path / _JOB}
+    return {
+        "handle": handle,
+        "client": client,
+        "controller": controller,
+        "ejected": ejected,
+        "raw": tmp_path / _JOB,
+        "languages": languages,
+    }
 
 
 def _script(monkeypatch: pytest.MonkeyPatch, passes: list[Any]) -> list[dict[str, Any]]:
@@ -333,6 +343,28 @@ async def _run_one_pass(
     )
 
 
+async def test_the_rip_writes_its_track_languages_before_makemkvcon_runs(
+    monkeypatch: pytest.MonkeyPatch, env: dict[str, Any]
+) -> None:
+    """The languages rip-start names reach MakeMKV's settings before the first pass reads the disc."""
+    track = _track(0)
+    seen_at_pass: list[list[list[str]]] = []
+
+    async def one(**kw: Any) -> None:
+        seen_at_pass.append(list(env["languages"]))
+        await _ok(kw, track, "Disc_t00.mkv")
+
+    _script(monkeypatch, [one])
+    await env["controller"]._execute_rip(
+        job_id=_JOB,
+        disc_type=DiscType.BLURAY,
+        device_path="/dev/sr0",
+        rip_start=RipStartResponse(job_id=_JOB, rip_preset_id="rpr", tracks=[track], track_languages=["eng", "deu"]),
+    )
+    assert seen_at_pass == [[["eng", "deu"]]]
+    assert env["languages"] == [["eng", "deu"]]
+
+
 async def test_a_finished_title_reports_every_result_field(
     monkeypatch: pytest.MonkeyPatch, env: dict[str, Any]
 ) -> None:
@@ -507,6 +539,7 @@ def _disc_rip(controller: JobController) -> disc_rip_module.DiscRip:
         ejector=controller._ejector,
         device=controller._device,
         default_min_length_seconds=controller._default_min_length_seconds,
+        hash_titles=controller._hash_titles,
         output_dir=raw_dir_module.RAW_ROOT / _JOB,
         job_id=_JOB,
         disc_type=DiscType.BLURAY,
@@ -614,6 +647,122 @@ async def test_await_drive_return_keeps_waiting_while_the_node_reads_a_state_oth
     controller = JobController(_Client(), "drv_x", device_path=DriveHandle("/dev/sr0"))  # type: ignore[arg-type]
     assert await _disc_rip(controller)._await_drive_return() is None
     assert reads == ["/dev/sr0"]
+
+
+def _settled(idx: int, raw: Path, *, expected: int) -> TrackView:
+    """A title the backend kept DONE across a restart: its file is in the job's raw folder."""
+    path = raw / f"Disc_t{idx:02d}.mkv"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(b"x" * 8)
+    return _track(idx).model_copy(
+        update={"status": TrackStatus.DONE, "output_path": str(path), "size_bytes": 8, "expected_size_bytes": expected}
+    )
+
+
+def _sized(idx: int, expected: int) -> TrackView:
+    return _track(idx).model_copy(update={"expected_size_bytes": expected})
+
+
+async def _rip_unsettled(**kw: Any) -> None:
+    for track in kw["tracks"]:
+        if track.id not in kw["skip_track_ids"]:
+            await _ok(kw, track, f"Disc_t{track.index:02d}.mkv")
+
+
+async def test_a_restart_resume_keeps_the_settled_title_and_rips_the_rest_per_title(monkeypatch, env) -> None:
+    raw: Path = env["raw"]
+    tracks = [_settled(0, raw, expected=100), _sized(1, 10), _sized(2, 10)]
+    (raw / "Disc_t01.mkv").write_bytes(b"partial")  # what the crashed pass left mid-write
+
+    calls = _script(monkeypatch, [_rip_unsettled])
+    await env["controller"]._execute_rip(
+        job_id=_JOB,
+        disc_type=DiscType.BLURAY,
+        device_path="/dev/sr0",
+        rip_start=RipStartResponse(job_id=_JOB, rip_preset_id="rpr", tracks=tracks),
+    )
+
+    client: _Client = env["client"]
+    # 20 of the 120 bytes `mkv all` would read are left: 16.7% <= 50%.
+    assert len(calls) == 1
+    assert calls[0]["skip_track_ids"] == {"trk_0"}
+    assert calls[0]["per_title"] is True
+    assert calls[0]["output_dir"] == raw / "resume-1"
+    assert client.statuses("trk_0") == []
+    assert (raw / "Disc_t00.mkv").exists()
+    assert not (raw / "Disc_t01.mkv").exists()
+    for tid in ("trk_1", "trk_2"):
+        assert client.statuses(tid) == [TrackStatus.IN_PROGRESS, TrackStatus.DONE]
+    assert client.completed == [_JOB]
+
+
+async def test_a_restart_resume_with_most_of_the_disc_left_uses_mkv_all(monkeypatch, env) -> None:
+    raw: Path = env["raw"]
+    tracks = [_settled(0, raw, expected=10), _sized(1, 100)]
+
+    calls = _script(monkeypatch, [_rip_unsettled])
+    await env["controller"]._execute_rip(
+        job_id=_JOB,
+        disc_type=DiscType.BLURAY,
+        device_path="/dev/sr0",
+        rip_start=RipStartResponse(job_id=_JOB, rip_preset_id="rpr", tracks=tracks),
+    )
+
+    assert calls[0]["skip_track_ids"] == {"trk_0"}
+    assert calls[0]["per_title"] is False
+
+
+async def test_a_restart_resume_rips_into_the_first_unused_resume_folder(monkeypatch, env) -> None:
+    raw: Path = env["raw"]
+    tracks = [_settled(0, raw, expected=100), _sized(1, 10)]
+    (raw / "resume-1").mkdir()
+
+    calls = _script(monkeypatch, [_rip_unsettled])
+    await env["controller"]._execute_rip(
+        job_id=_JOB,
+        disc_type=DiscType.BLURAY,
+        device_path="/dev/sr0",
+        rip_start=RipStartResponse(job_id=_JOB, rip_preset_id="rpr", tracks=tracks),
+    )
+
+    assert calls[0]["output_dir"] == raw / "resume-2"
+
+
+async def test_a_fresh_rip_reads_the_whole_disc_into_the_job_folder(monkeypatch, env) -> None:
+    tracks = [_sized(0, 100), _sized(1, 10)]
+
+    calls = _script(monkeypatch, [_rip_unsettled])
+    await env["controller"]._execute_rip(
+        job_id=_JOB,
+        disc_type=DiscType.BLURAY,
+        device_path="/dev/sr0",
+        rip_start=RipStartResponse(job_id=_JOB, rip_preset_id="rpr", tracks=tracks),
+    )
+
+    assert calls[0]["skip_track_ids"] == set()
+    assert calls[0]["per_title"] is False
+    assert calls[0]["output_dir"] == env["raw"]
+
+
+async def test_the_rip_is_told_the_minimum_the_scan_listed_titles_with(monkeypatch, env) -> None:
+    """A single-title rip numbers its titles under the scan's minimum, not the session's: the Two Towers scan listed
+    at 1100 s, and a rip under another minimum named the main menu as title 1."""
+    calls = _script(monkeypatch, [_rip_unsettled])
+    await env["controller"]._execute_rip(
+        job_id=_JOB,
+        disc_type=DiscType.BLURAY,
+        device_path="/dev/sr0",
+        rip_start=RipStartResponse(
+            job_id=_JOB,
+            rip_preset_id="rpr",
+            tracks=[_sized(0, 100)],
+            min_length_seconds=1500,
+            min_title_length_seconds=1100,
+        ),
+    )
+
+    assert calls[0]["min_length_seconds"] == 1500
+    assert calls[0]["scan_min_length_seconds"] == 1100
 
 
 class _PatchSpy:

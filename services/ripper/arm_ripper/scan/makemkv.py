@@ -7,7 +7,7 @@ from arm_common import DiscType
 from arm_common.schemas import DiscFingerprintInput, ScanResult, ScanTitle
 from arm_ripper.scan.disc_probe import DiscProbe, probe_disc
 from arm_ripper.scan.makemkv_info import parse_makemkvcon_info
-from arm_ripper.source import makemkv_source_url
+from arm_ripper.source import MAKEMKV_OWN_SOURCE_ONLY, makemkv_source_url
 
 logger = logging.getLogger("arm_ripper.scan.makemkv")
 
@@ -22,6 +22,10 @@ MAKEMKV_EXPIRED_PREFIX = b"MSG:5021,"
 
 class ScanError(Exception):
     pass
+
+
+class ScanTimeoutError(ScanError):
+    """makemkvcon did not finish reading the disc within the scan timeout."""
 
 
 class MakemkvBinaryExpiredError(ScanError):
@@ -102,11 +106,12 @@ class _InfoRun(NamedTuple):
 async def _run_info(device_path: str, min_title_length_seconds: int, timeout_seconds: float) -> _InfoRun:
     """Run `makemkvcon info` on the device, killed after `timeout_seconds`.
 
-    Raises ScanError when makemkvcon is not on PATH or times out.
+    Raises ScanError when makemkvcon is not on PATH, ScanTimeoutError when it times out.
     """
     cmd = [
         "makemkvcon",
         "-r",
+        MAKEMKV_OWN_SOURCE_ONLY,
         "--cache=1",
         f"--minlength={min_title_length_seconds}",
         "info",
@@ -128,7 +133,7 @@ async def _run_info(device_path: str, min_title_length_seconds: int, timeout_sec
     except asyncio.TimeoutError:
         proc.kill()
         await proc.wait()
-        raise ScanError(f"makemkvcon timed out after {timeout_seconds}s") from None
+        raise ScanTimeoutError(f"makemkvcon timed out after {timeout_seconds}s") from None
 
     await proc.wait()
     return _InfoRun(stdout, stderr, expired, proc.returncode)

@@ -28,6 +28,7 @@ from arm_backend.job_views import job_detail_view, job_list_views
 from arm_backend.log_reader import per_job_log_path
 from arm_backend.metadata.identity_payload import external_ids_of
 from arm_backend.path_template import TemplateValidationError
+from arm_backend.pause_policy import PAUSED_DETAIL, refuses_new_jobs
 from arm_backend.routers._deps import get_hub, get_stage_runner
 from arm_backend.routers._params import JobIdParam
 from arm_backend.constants import CONFIG_SINGLETON_ID
@@ -46,6 +47,7 @@ from arm_common import (
 )
 from arm_common.models import Track, TranscodeTask
 from arm_common.models._columns import enum_value_str
+from arm_common.path_containment import is_relative_path
 from arm_common.schemas import (
     AbandonJobRequest,
     ApplySessionRequest,
@@ -430,7 +432,7 @@ async def _resolve_media_outputs(db: AsyncSession, job_id: str) -> list[Path]:
             .where(col(TranscodeTask.output_path).is_not(None))
         )
     ).all()
-    return [media_root / r[0] for r in rows]
+    return [media_root / r[0] for r in rows if is_relative_path(r[0])]
 
 
 def _delete_per_job_log(job_id: str) -> None:
@@ -641,11 +643,8 @@ async def manual_trigger(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"unknown drive_id: {req.drive_id}")
 
     cfg = (await db.execute(select(Config).where(col(Config.id) == CONFIG_SINGLETON_ID))).scalar_one_or_none()
-    if cfg is not None and cfg.ripping_paused:
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail="ripping is paused; no new jobs accepted",
-        )
+    if refuses_new_jobs(cfg):
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=PAUSED_DETAIL)
 
     # The ripper drops a trigger while it owns any job, and no ripper acts on
     # one for a detached drive or after it stopped beating. Refuse those here,
@@ -819,7 +818,10 @@ async def apply_session(
     db: AsyncSession = Depends(get_session),
     hub: WSHub = Depends(get_hub),
 ) -> ApplySessionResponse:
-    job = (await db.execute(select(Job).where(col(Job.id) == job_id))).scalar_one_or_none()
+    # FOR UPDATE: an apply to a ripping job parks for rip-complete to fan out.
+    # rip-complete's status write waits for this lock, so it drains only after
+    # the parked row is committed (or this apply sees the job already ripped).
+    job = (await db.execute(select(Job).where(col(Job.id) == job_id).with_for_update())).scalar_one_or_none()
     if job is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"unknown job_id: {job_id}")
 

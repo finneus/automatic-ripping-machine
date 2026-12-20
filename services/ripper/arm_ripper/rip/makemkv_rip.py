@@ -3,7 +3,9 @@
 `rip_disc` shells out to `makemkvcon mkv ... all <outdir>` exactly once
 per disc. The drive stays open for the entire rip, so
 there is no between-titles gap for SCSI NOT_READY or USB autosuspend
-to hit.
+to hit. When the operator kept exactly one title, that one invocation
+names the title (`makemkvcon mkv ... <title id> <outdir>`) instead of
+`all`, so the titles nobody wanted are never read off the disc.
 
 Per-title attribution is reconstructed from the robot stream:
   - PRGC:5017 ("Saving to MKV file") lines fire once at the start of
@@ -44,7 +46,7 @@ from arm_ripper.rip.makemkv_stream import (
     finish_pending_titles,
 )
 from arm_ripper.rip.result import RipResult
-from arm_ripper.source import makemkv_source_url
+from arm_ripper.source import MAKEMKV_OWN_SOURCE_ONLY, makemkv_source_url
 
 logger = logging.getLogger("arm_ripper.rip.makemkv")
 
@@ -96,12 +98,57 @@ def _mkv_all_command(device_path: str, output_dir: Path, minlength_seconds: int)
         "makemkvcon",
         "mkv",
         "--robot",
+        MAKEMKV_OWN_SOURCE_ONLY,
         "--progress=-stdout",
         f"--minlength={minlength_seconds}",
         makemkv_source_url(device_path),
         "all",
         str(output_dir),
     ]
+
+
+def _mkv_title_command(
+    device_path: str, output_dir: Path, title_index: int, numbering_minlength_seconds: int | None = None
+) -> list[str]:
+    """The single `makemkvcon mkv` argv that rips just `title_index`, the title id the scan's `info` reported.
+
+    MakeMKV numbers titles after its minimum-length filter, so the id names the title the scan saw only under the
+    scan's own minimum: `numbering_minlength_seconds`, passed as `--minlength`. Without it (an older backend that
+    sends no scan minimum) MakeMKV's own setting applies, as it did for that scan. A different minimum shifts the ids:
+    a scan at 1100 s and a rip at MakeMKV's 120 s turned title 1 from the film into the disc's main menu."""
+    minlength = [] if numbering_minlength_seconds is None else [f"--minlength={numbering_minlength_seconds}"]
+    return [
+        "makemkvcon",
+        "mkv",
+        "--robot",
+        MAKEMKV_OWN_SOURCE_ONLY,
+        "--progress=-stdout",
+        *minlength,
+        makemkv_source_url(device_path),
+        str(title_index),
+        str(output_dir),
+    ]
+
+
+def _mkv_command(
+    device_path: str,
+    output_dir: Path,
+    minlength_seconds: int,
+    title_index: int | None,
+    numbering_minlength_seconds: int | None = None,
+) -> list[str]:
+    """The argv for this rip: every title of at least `minlength_seconds`, or only `title_index` when one is given
+    (numbered under the scan's minimum, `numbering_minlength_seconds`)."""
+    if title_index is None:
+        return _mkv_all_command(device_path, output_dir, minlength_seconds)
+    return _mkv_title_command(device_path, output_dir, title_index, numbering_minlength_seconds)
+
+
+def _rip_scope(minlength_seconds: int, title_index: int | None) -> str:
+    """What one rip reads off the disc, for its log line."""
+    if title_index is None:
+        return f"all minlength={minlength_seconds}s"
+    return f"title {title_index}"
 
 
 async def _attribute_outputs(output_dir: Path, eligible: list[int], hash_outputs: bool) -> dict[int, RipResult]:
@@ -148,7 +195,7 @@ def _failed_titles(state: ParserState, eligible: list[int], ripped: dict[int, Ri
         if title_idx in ripped:
             continue
         if ts.fail_reason:
-            failed[title_idx] = RipResult(ok=False, error=ts.fail_reason)
+            failed[title_idx] = RipResult(ok=False, error=ts.with_read_errors(ts.fail_reason))
 
     # Eligible source indexes that didn't get a file *and* don't have
     # a captured failure reason are surfaced as a generic "produced no
@@ -157,10 +204,9 @@ def _failed_titles(state: ParserState, eligible: list[int], ripped: dict[int, Ri
     for source_idx in eligible:
         if source_idx in ripped or source_idx in failed:
             continue
-        failed[source_idx] = RipResult(
-            ok=False,
-            error="makemkvcon exited 0 but produced no .mkv for this title",
-        )
+        reason = "makemkvcon exited 0 but produced no .mkv for this title"
+        title = state.titles.get(source_idx)
+        failed[source_idx] = RipResult(ok=False, error=title.with_read_errors(reason) if title else reason)
     return failed
 
 
@@ -175,6 +221,8 @@ async def rip_disc(
     on_title_done: OnTitleDone | None = None,
     hash_outputs: bool = True,
     stop: asyncio.Event | None = None,
+    title: int | None = None,
+    title_numbering_minlength_seconds: int | None = None,
 ) -> RipDiscResult:
     """Rip every title with duration ≥ `minlength_seconds` from the disc
     in `device_path` to `output_dir`. Single makemkvcon invocation; the
@@ -195,6 +243,13 @@ async def rip_disc(
     `stop`, when set mid-rip, kills makemkvcon and returns STOPPED_ERROR as
     the overall error (see run_makemkvcon).
 
+    `title`, when given, rips only that title (its scan `info` title
+    id) instead of `all`; `minlength_seconds` then plays no part, and
+    `title_numbering_minlength_seconds` (the minimum the scan listed
+    titles with) keeps the id on the title the scan saw (see
+    `_mkv_title_command`). Pass `eligible_source_indexes=[title]`
+    with it: MakeMKV writes one file, at output position 0.
+
     `hash_outputs=False` leaves `sha256` unset on every result: the
     dispatcher hashes each title itself as soon as it is written, so the
     pass overlaps the rip instead of re-reading every file after it.
@@ -206,12 +261,12 @@ async def rip_disc(
     and are FAILED.
     """
     output_dir.mkdir(parents=True, exist_ok=True)
-    cmd = _mkv_all_command(device_path, output_dir, minlength_seconds)
+    cmd = _mkv_command(device_path, output_dir, minlength_seconds, title, title_numbering_minlength_seconds)
     logger.debug(
-        "makemkvcon mkv all device=%s outdir=%s minlength=%ds",
+        "makemkvcon mkv %s device=%s outdir=%s",
+        _rip_scope(minlength_seconds, title),
         device_path,
         output_dir,
-        minlength_seconds,
     )
 
     state = ParserState()

@@ -4,7 +4,13 @@
 	import { sessionOptionLabel } from '$lib/sessions/routes';
 	import { DriveCardActions } from '$lib/stores/drive-card-actions.svelte';
 	import { defaultSessionChoices, manualRipSessionChoices } from '$lib/sessions/sessions';
-	import { hasLiveJob, isDriveDetached, prescanOverrideCount, startRipBlockedReason } from '$lib/drives/drives';
+	import {
+		hasLiveJob,
+		isDriveDetached,
+		isManualMode,
+		prescanOverrideCount,
+		startRipBlockedReason
+	} from '$lib/drives/drives';
 	import type { PrescanKey } from '$lib/drives/settings';
 	import DriveSettingsPanel from './DriveSettingsPanel.svelte';
 	import DriveCardHeader from './DriveCardHeader.svelte';
@@ -36,6 +42,7 @@
 	const isDetached = $derived(isDriveDetached(drive));
 	const startRipBlocked = $derived(startRipBlockedReason(drive));
 	const prescanOverrides = $derived(prescanOverrideCount(drive));
+	const manualMode = $derived(isManualMode(drive, globalAutoRip));
 
 	const pickerSessions = $derived(manualRipSessionChoices(sessions, transcodePresets, $transcoderEnabled));
 	const defaultPickerSessions = $derived(
@@ -118,7 +125,7 @@
 			aria-label="Rip mode"
 			title="Rip on insert (Auto), wait for Start (Manual), or follow the global default"
 			disabled={actions.togglingMode}
-			data-manual={drive.drive_mode === 'manual' || (drive.drive_mode == null && !globalAutoRip)}
+			data-manual={manualMode}
 			value={drive.drive_mode ?? ''}
 			onchange={(e) => actions.setMode(drive.id, (e.currentTarget as HTMLSelectElement).value)}
 		>
@@ -174,6 +181,12 @@
 			>{actions.unenrolling ? 'Unenrolling...' : 'Unenroll'}</button
 		>
 	</div>
+
+	{#if manualMode}
+		<p class="mt-1 drive-card-mode-hint" data-testid="drive-manual-hint">
+			Manual: a disc inserted here waits until you press Start rip.
+		</p>
+	{/if}
 
 	{#if actions.manualError}
 		<p class="field-error mt-1 drive-card-error" data-testid="drive-manual-error">{actions.manualError}</p>
@@ -336,6 +349,10 @@
 
 	.drive-card-error {
 		font-size: 0.6875rem;
+	}
+	.drive-card-mode-hint {
+		font-size: 0.6875rem;
+		color: var(--color-text-muted);
 	}
 	.drive-card-current-rip {
 		border-top: 1px solid var(--color-border);

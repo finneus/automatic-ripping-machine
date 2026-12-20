@@ -62,6 +62,12 @@ def _remove_raw_dir(raw_dir: Path, job_id: str) -> int:
     return 1
 
 
+def remove_raw_dir(job_id: str, raw_root: Path) -> int:
+    """rmtree the job's raw dir under `raw_root` (`_raw_dir_of` checks the id). 1 when removed, else 0; raises
+    ValueError on a malformed job id."""
+    return _remove_raw_dir(_raw_dir_of(job_id, raw_root), job_id)
+
+
 def _remove_disc_backup(path: Path, media_root: Path) -> bool:
     """Remove a disc backup folder's structure. True when the output counts as removed."""
     # A disc backup's output is its title folder. Only ever the
@@ -87,7 +93,11 @@ def _remove_disc_backup(path: Path, media_root: Path) -> bool:
 
 
 def _remove_media_output(path: Path, media_root: Path) -> bool:
-    """Remove one media output. True when it counts as removed; an OSError skips it."""
+    """Remove one media output. True when it counts as removed; an OSError skips it. A path that leaves media_root
+    by name (an absolute or `..` output path) is never touched; a symlinked sub-folder inside it is followed."""
+    if not _inside_by_name(path, media_root):
+        logger.warning("delete: refusing media output outside media_root path=%s", path)
+        return False
     try:
         if path.is_dir() and not path.is_symlink():
             return _remove_disc_backup(path, media_root)
@@ -99,6 +109,13 @@ def _remove_media_output(path: Path, media_root: Path) -> bool:
         logger.warning("delete: media delete failed path=%s err=%s", path, exc)
         return False
     return True
+
+
+def _inside_by_name(path: Path, media_root: Path) -> bool:
+    """Whether `path`, with its `..` segments folded, names something strictly inside `media_root`."""
+    folded = Path(os.path.normpath(path))
+    root = Path(os.path.normpath(media_root))
+    return folded != root and folded.is_relative_to(root)
 
 
 def _prune_emptied_parents(parents: set[Path], media_root: Path) -> int:
@@ -130,8 +147,7 @@ def delete_job_files(
     Idempotent: missing raw dir, missing files, and missing parents are all
     expected. Returns counters for the operator log.
     """
-    raw_dir = _raw_dir_of(job_id, raw_root)
-    raw_removed = _remove_raw_dir(raw_dir, job_id)
+    raw_removed = remove_raw_dir(job_id, raw_root)
 
     files_removed = 0
     parents_seen: set[Path] = set()

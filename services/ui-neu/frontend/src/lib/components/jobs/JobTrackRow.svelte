@@ -2,8 +2,10 @@
 	import PosterImage from '$lib/components/shared/PosterImage.svelte';
 	import StatusBadge from '$lib/components/shared/StatusBadge.svelte';
 	import TrackTitleSearch from '$lib/components/match/TrackTitleSearch.svelte';
+	import TrackSourceDetails from '$lib/components/jobs/TrackSourceDetails.svelte';
+	import { scanTitleAt, scanTitlesOf } from '$lib/jobs/scan-streams';
 	import { formatFps } from '$lib/transcode/fps';
-	import { trackKindLabel, trackSizeLabel } from '$lib/jobs/track-fields';
+	import { INCLUDE_TRACK_HINT, isUnrippedExclusion, trackKindLabel, trackSizeLabel } from '$lib/jobs/track-fields';
 	import { formatTrackLength } from '$lib/utils/format';
 	import { isAdmin } from '$lib/stores/auth';
 	import type { Snippet } from 'svelte';
@@ -40,6 +42,11 @@
 	// `checked={!track.excluded}` writes the input only when the value changes,
 	// and a failed save reloads the same value, so the box would keep the
 	// user's click. Once the save and reload settle, put the server's value back.
+	// The scanned title a video track was made from: its playlist, audio and subtitles tell variants apart.
+	let scanTitle = $derived(
+		track.kind === 'video_title' ? scanTitleAt(scanTitlesOf(job.metadata_json), track.index) : undefined
+	);
+
 	async function toggleIncluded(e: Event) {
 		const box = e.currentTarget as HTMLInputElement;
 		await onexcludedchange(track.id, !box.checked);
@@ -105,6 +112,9 @@
 		{:else}
 			{@render editTrigger(untitledText)}
 		{/if}
+		{#if scanTitle}
+			<TrackSourceDetails title={scanTitle} />
+		{/if}
 	</td>
 	{#if tracksAreSeries}
 		<td class="table-cell" data-label="Episode">
@@ -149,7 +159,7 @@
 				type="checkbox"
 				checked={!track.excluded}
 				onchange={toggleIncluded}
-				title="Include this track in transcode output (the disc still rips in full)"
+				title={INCLUDE_TRACK_HINT}
 				class="job-detail-track-checkbox"
 			/>
 			{#if excludeError}<span class="field-error job-detail-track-exclude-error" role="alert">{excludeError}</span>{/if}
@@ -159,12 +169,16 @@
 	</td>
 	<!-- Rip outcome -->
 	<td class="table-cell" data-label="Rip">
-		<span class="flex items-center gap-1">
-			<StatusBadge status={track.status} />
-			{#if track.attempts > 1}
-				<span class="job-detail-track-attempts" title="Rip attempts">x{track.attempts}</span>
-			{/if}
-		</span>
+		{#if isUnrippedExclusion(track, job.status)}
+			<span class="job-detail-track-faint" title="Excluded, so the rip did not read it">not ripped</span>
+		{:else}
+			<span class="flex items-center gap-1">
+				<StatusBadge status={track.status} />
+				{#if track.attempts > 1}
+					<span class="job-detail-track-attempts" title="Rip attempts">x{track.attempts}</span>
+				{/if}
+			</span>
+		{/if}
 	</td>
 	<!-- Transcode outcome (— when no transcode task yet) -->
 	<td class="table-cell" data-label="Transcode">

@@ -5,6 +5,7 @@ import {
 	NO_SERIAL_LABEL,
 	driveStatusLabel,
 	isDriveDetached,
+	isManualMode,
 	isRipperOfflinePresent,
 	isRipping,
 	opticalOnly,
@@ -158,5 +159,18 @@ describe('prescanOverrideCount', () => {
 	});
 	it('counts the scan timeout, even when it is 0', () => {
 		expect(prescanOverrideCount(drive({ prescan_timeout: 0 }))).toBe(1);
+	});
+});
+
+describe('isManualMode', () => {
+	it.each([
+		['manual', true, true],
+		['manual', false, true],
+		['auto', false, false],
+		['auto', true, false],
+		[null, false, true],
+		[null, true, false]
+	] as const)('drive_mode %s with global auto-rip %s is manual: %s', (mode, globalAutoRip, expected) => {
+		expect(isManualMode({ drive_mode: mode }, globalAutoRip)).toBe(expected);
 	});
 });

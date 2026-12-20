@@ -24,8 +24,8 @@ def test_clip_error_keeps_the_tail_not_the_head() -> None:
     head = "x" * (_MAX_ERROR_CHARS * 2)
     msg = head + "\nDriver does not support the required nvenc API version"
     clipped = _clip_error(msg)
-    assert len(clipped) <= _MAX_ERROR_CHARS + len("…(truncated)…\n")
-    assert clipped.startswith("…(truncated)…\n")
+    assert len(clipped) <= _MAX_ERROR_CHARS + len("...(truncated)...\n")
+    assert clipped.startswith("...(truncated)...\n")
     assert "Driver does not support the required nvenc API version" in clipped
 
 

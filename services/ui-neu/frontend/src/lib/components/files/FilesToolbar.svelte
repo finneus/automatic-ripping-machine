@@ -40,11 +40,13 @@
 			Delete {browser.selectedKeys.size}
 		</button>
 	{/if}
-	{#if $isAdmin && features.maintenance}
+	{#if $isAdmin && features.orphanFolders}
 		<!-- Orphan folders -->
 		<button type="button" onclick={onorphans} class="btn btn-icon files-page-toolbar-btn" title="Orphan folders">
 			<Glyph name="folder-plus" class="h-5 w-5" />
 		</button>
+	{/if}
+	{#if $isAdmin && features.transcoderCleanup}
 		<!-- Transcoder cleanup -->
 		<button
 			type="button"

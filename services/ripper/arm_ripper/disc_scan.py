@@ -5,7 +5,7 @@ import logging
 
 from arm_common.schemas import ScanResult
 from arm_ripper.drive_poll import DriveErrorKind, DriveState, classify_drive_error, read_drive_status
-from arm_ripper.scan import ScanError, scan as scan_disc
+from arm_ripper.scan import ScanError, ScanTimeoutError, scan as scan_disc
 from arm_ripper.scan.makemkv import SCAN_TIMEOUT_SECONDS
 from arm_ripper.source import is_file_source
 
@@ -26,10 +26,19 @@ SCAN_NOT_READY_BACKOFFS = (2.0, 4.0, 8.0, 12.0)  # between attempts 1→2, 2→3
 async def scan_or_none(
     device_path: str, min_title_length_seconds: int, *, timeout_seconds: float = SCAN_TIMEOUT_SECONDS
 ) -> ScanResult | None:
-    """Scan the disc, listing titles down to `min_title_length_seconds`, or None after a log line when the scan fails or the drive goes absent mid-scan (which ends
-    the pipeline). Any other OSError propagates."""
+    """Scan the disc, listing titles down to `min_title_length_seconds`, or None after a log line when the scan fails
+    or the drive goes absent mid-scan (which ends the pipeline). A timed-out scan is not retried: it already gave the
+    drive the whole timeout to become readable. Any other OSError propagates."""
     try:
         return await _scan_with_ready_retry(device_path, min_title_length_seconds, timeout_seconds)
+    except ScanTimeoutError as e:
+        logger.error(
+            "SCAN_TIMED_OUT device=%s err=%s — MakeMKV did not finish reading the disc, so it is not retried; "
+            "a UHD disc needs MakeMKV's online disc service. Eject and reinsert the disc to scan it again",
+            device_path,
+            e,
+        )
+        return None
     except ScanError as e:
         logger.error("scan failed device=%s err=%s", device_path, e)
         return None

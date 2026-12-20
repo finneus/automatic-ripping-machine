@@ -47,6 +47,7 @@ from arm_backend.notifications.url_composer import redact_apprise_url
 from arm_common import Config, Job, JobStatus, User
 from arm_common.config_metadata import CONFIG_FIELD_META
 from arm_common.enums import MissMediaType, MissTitlesKept, PreviouslyRippedAction
+from arm_common.languages import preferred_languages
 from arm_common.schemas.drives import DEFAULT_SCAN_TIMEOUT_SECONDS
 from arm_common.schemas import (
     ConfigUpdateRequest,
@@ -95,6 +96,7 @@ def _to_view(cfg: Config) -> ConfigView:
         # server_default only) for rows/fixtures predating these columns.
         hold_for_review=bool(cfg.hold_for_review),
         manual_wait_seconds=int(cfg.manual_wait_seconds) if cfg.manual_wait_seconds is not None else 60,
+        preferred_audio_languages=preferred_languages(cfg.preferred_audio_languages),
         on_previously_ripped=cfg.on_previously_ripped or PreviouslyRippedAction.HOLD,
         miss_media_type=cfg.miss_media_type or MissMediaType.MOVIE,
         miss_titles_kept=cfg.miss_titles_kept or MissTitlesKept.ALL,

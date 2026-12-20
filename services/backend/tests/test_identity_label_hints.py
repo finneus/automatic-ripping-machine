@@ -8,7 +8,7 @@ from arm_common.schemas import ScanResult
 
 from arm_backend.identity.sources.base import JobContext
 from arm_backend.identity.sources.label_hints import LABEL
-from arm_backend.identity.sources.label_parser import LabelHints, parse_label
+from arm_backend.identity.sources.label_parser import LabelHints, names_no_title, parse_label
 
 NOW = datetime(2026, 9, 28, tzinfo=timezone.utc)
 
@@ -35,10 +35,31 @@ NOW = datetime(2026, 9, 28, tzinfo=timezone.utc)
         ("PLANET_EARTH_DISC_TWO", LabelHints("planet earth", None, 2, None)),
         ("MOVIE_16X9_SKU1234", LabelHints("movie", None, None, None)),
         ("Some Movie - Blu-rayTM", LabelHints("some movie", None, None, None)),
+        # BDMT disc names: the season spelled out, the disc marker in brackets
+        # and often on its own line.
+        ("Suits: Season Seven\n(Disc 4)", LabelHints("suits", 7, 4, None)),
+        ("The Wire: Season Three [Disc Two]", LabelHints("the wire", 3, 2, None)),
+        ("Friends (Disc 2 of 4)", LabelHints("friends", None, 2, 4)),
+        ("Lost (Season 4)", LabelHints("lost", 4, None, None)),
+        ("THE_OFFICE_SEASON_TWO", LabelHints("the office", 2, None, None)),
     ],
 )
 def test_parse_label_extracts_hints(raw: str, expected: LabelHints) -> None:
     assert parse_label(raw) == expected
+
+
+@pytest.mark.parametrize(
+    ("raw", "title"),
+    [
+        ("Alien (1979)", "alien (1979)"),
+        ("Se7en (Director's Cut)", "se7en (director's cut)"),
+        ("Planet (Disc)", "planet (disc)"),
+    ],
+)
+def test_parse_label_leaves_other_brackets_alone(raw: str, title: str) -> None:
+    """Only a trailing bracket that holds a whole season / disc marker is
+    unwrapped; a year or an edition in brackets stays title text."""
+    assert parse_label(raw) == LabelHints(title, None, None, None)
 
 
 @pytest.mark.parametrize(
@@ -156,3 +177,46 @@ def test_label_source_disc_marker_still_emits_title() -> None:
     claims = LABEL.run(_ctx("LOTR_FELLOWSHIP_D2"))
     assert claims.status == "ok"
     assert claims.job.model_dump(exclude_unset=True) == {"disc_number": 2, "title": "lotr fellowship"}
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "Blu-ray",
+        "BLU-RAY",
+        "Blu-ray™",
+        "Blu-ray Disc",
+        "BD-ROM",
+        "BDMV",
+        "UHD Blu-ray",
+        "4K Ultra HD",
+        "Untitled",
+        "LOGICAL_VOLUME_ID",
+        "DVD_VIDEO",
+    ],
+)
+def test_parse_label_format_only_name_has_no_title(raw: str) -> None:
+    """A name that only says what the disc is ("Blu-ray", left in by the authoring
+    template) is no search title: a search for it finds a film with the words in
+    its title instead of the disc's."""
+    assert parse_label(raw).title == ""
+
+
+@pytest.mark.parametrize(
+    ("raw", "title"),
+    [("Blu-ray Disc Story", "blu ray disc story"), ("The Disc", "the disc"), ("Arrival - Blu-ray", "arrival")],
+)
+def test_parse_label_keeps_titles_that_contain_format_words(raw: str, title: str) -> None:
+    assert parse_label(raw).title == title
+
+
+def test_parse_label_format_only_name_keeps_its_markers() -> None:
+    assert parse_label("BLU_RAY_S2_D3") == LabelHints("", 2, 3, None)
+
+
+@pytest.mark.parametrize(
+    ("text", "names_none"),
+    [("LOGICAL VOLUME ID", True), ("logical_volume_id", True), ("Blu-ray", True), ("Logical Volume", False)],
+)
+def test_names_no_title(text: str, names_none: bool):
+    assert names_no_title(text) is names_none

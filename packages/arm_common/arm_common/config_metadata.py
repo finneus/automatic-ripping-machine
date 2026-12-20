@@ -1,5 +1,7 @@
 from pydantic import BaseModel
 
+from arm_common.languages import AUDIO_LANGUAGE_LABELS
+
 
 class ConfigFieldMeta(BaseModel):
     """Render + classification metadata for one configuration field. The single
@@ -144,7 +146,7 @@ CONFIG_FIELD_META: list[ConfigFieldMeta] = [
         help=(
             "When off, a TV show match waits on the job page for you to confirm it and the disc is held with no "
             "countdown; every episode placement is then a guess too: still placed, shown amber, and it holds the "
-            "countdown. Ripping › Review first still holds every disc."
+            "countdown. Ripping > Review first still holds every disc."
         ),
         type="bool",
         editable=True,
@@ -168,7 +170,7 @@ CONFIG_FIELD_META: list[ConfigFieldMeta] = [
         label="Apply confident movie matches",
         help=(
             "When off, a movie match waits on the job page for you to confirm it and the disc is held with no "
-            "countdown. Ripping › Review first still holds every disc."
+            "countdown. Ripping > Review first still holds every disc."
         ),
         type="bool",
         editable=True,
@@ -191,7 +193,7 @@ CONFIG_FIELD_META: list[ConfigFieldMeta] = [
         label="Apply confident music matches",
         help=(
             "When off, an audio CD match waits on the job page for you to confirm it and the disc is held with no "
-            "countdown. Ripping › Review first still holds every disc."
+            "countdown. Ripping > Review first still holds every disc."
         ),
         type="bool",
         editable=True,
@@ -278,6 +280,21 @@ CONFIG_FIELD_META: list[ConfigFieldMeta] = [
         setup_order=2,
     ),
     ConfigFieldMeta(
+        key="preferred_audio_languages",
+        group="Ripping",
+        tier="operator",
+        label="Preferred audio languages",
+        help="When a disc holds the film several times at the same length (one per language group), the main "
+        "feature is the one with these audio languages, in this order; between variants with the same audio, the one "
+        "MakeMKV marks with the first of these languages (its opening text and credits). With none ticked, the "
+        "variant with the most audio languages wins. The rip also keeps only audio and subtitle tracks in these "
+        "languages (plus untagged audio and a disc's only audio track); with none ticked it keeps MakeMKV's default.",
+        type="ranked",
+        editable=True,
+        enum_values=list(AUDIO_LANGUAGE_LABELS),
+        enum_labels=AUDIO_LANGUAGE_LABELS,
+    ),
+    ConfigFieldMeta(
         key="block_on_miss",
         group="Ripping",
         tier="operator",
@@ -358,9 +375,18 @@ CONFIG_FIELD_META: list[ConfigFieldMeta] = [
         type="int",
         editable=True,
     ),
-    # NOTE: default_retention_policy is intentionally NOT registered — the column
-    # + RetentionPolicy enum persist, but no consumer prunes raw rips yet, so the
-    # knob is hidden rather than shown-but-inert. Register it once a consumer exists.
+    ConfigFieldMeta(
+        key="default_retention_policy",
+        group="Ripping",
+        tier="operator",
+        label="Raw rips after the sessions",
+        help="Keep: the raw rip stays in /raw. Delete: once every session applied to a disc is done, its raw rip "
+        "(titles no session used, the source of an encode) is deleted. A partial rip or a failed session keeps it.",
+        type="enum",
+        editable=True,
+        enum_values=["keep_forever", "prune_after_session"],
+        enum_labels={"keep_forever": "Keep", "prune_after_session": "Delete after the sessions are done"},
+    ),
     # --- Transcoding ---
     ConfigFieldMeta(
         key="transcode_enabled",

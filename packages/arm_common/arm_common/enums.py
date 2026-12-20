@@ -159,8 +159,16 @@ RESOLVABLE_PRESERVE_JOB_STATUSES: frozenset[JobStatus] = frozenset(
 RESOLVABLE_JOB_STATUSES: frozenset[JobStatus] = RESOLVABLE_PROMOTE_JOB_STATUSES | RESOLVABLE_PRESERVE_JOB_STATUSES
 # Session apply (POST /jobs/{id}/transcode). OK = resolve outputs now (or park
 # as no_tracks pre-rip); PARK = park as waiting_identify until the job is identified.
+# RIPPING is pre-rip for apply: the session parks and rip-complete fans it out,
+# so a session can still be chosen once the review countdown has started the rip.
 APPLY_OK_JOB_STATUSES: frozenset[JobStatus] = frozenset(
-    {JobStatus.IDENTIFIED, JobStatus.AWAITING_REVIEW, JobStatus.RIPPED, JobStatus.RIPPED_PARTIAL}
+    {
+        JobStatus.IDENTIFIED,
+        JobStatus.AWAITING_REVIEW,
+        JobStatus.RIPPING,
+        JobStatus.RIPPED,
+        JobStatus.RIPPED_PARTIAL,
+    }
 )
 APPLY_PARK_JOB_STATUSES: frozenset[JobStatus] = frozenset(
     {JobStatus.AWAITING_USER_ID, JobStatus.RIPPED_AWAITING_IDENTIFY}
@@ -188,6 +196,19 @@ class TrackKind(StrEnum):
     AUDIO_TRACK = "audio_track"
     DATA_DUMP = "data_dump"
     DISC_BACKUP = "disc_backup"
+
+
+class ResumeMode(StrEnum):
+    """How a rip resumed after a restart or a lost drive reads the disc again.
+
+    `auto` picks per resume by data (see `ResumePolicy`); the other two force one path.
+    """
+
+    AUTO = "auto"
+    # One `makemkvcon mkv … all` over the whole disc; settled titles' new files are deleted.
+    MKV_ALL = "mkv_all"
+    # One `makemkvcon mkv … <title>` per unsettled title.
+    PER_TITLE = "per_title"
 
 
 class TrackRole(StrEnum):

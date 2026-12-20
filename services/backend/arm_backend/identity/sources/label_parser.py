@@ -12,6 +12,44 @@ import re
 import unicodedata
 from dataclasses import dataclass
 
+# Names that only say what the disc is, or that an authoring tool left in place of one. Templates leave "Blu-ray" as
+# the BDMT disc name and `LOGICAL_VOLUME_ID` or `DVD_VIDEO` as the volume label, and a search for them finds whatever
+# film has the words in its title ("... Live Blu-ray"). Compared with everything but a-z0-9 removed.
+NO_TITLE_NAMES = frozenset(
+    {
+        "bluray",
+        "bluraydisc",
+        "bluraytm",
+        "bluray3d",
+        "3dbluray",
+        "4kbluray",
+        "4kuhd",
+        "4kultrahd",
+        "4kultrahdbluray",
+        "bd",
+        "bdrom",
+        "bdmv",
+        "uhd",
+        "uhdbluray",
+        "ultrahd",
+        "ultrahdbluray",
+        "disc",
+        "untitled",
+        "notitle",
+        "logicalvolumeid",
+        "volumeid",
+        "dvdvideo",
+        "dvdvolume",
+        "newvolume",
+    }
+)
+
+
+def names_no_title(text: str) -> bool:
+    """True when `text` is only a name from `NO_TITLE_NAMES` ("Blu-ray", "uhd"), which names no film."""
+    return re.sub(r"[^a-z0-9]", "", text.lower()) in NO_TITLE_NAMES
+
+
 _WORD_NUMBERS = {
     "one": 1,
     "two": 2,
@@ -31,7 +69,15 @@ _DISC_WORD_RE = re.compile(r"[\s-]DISC[\s-](" + "|".join(_WORD_NUMBERS) + r")$",
 # from an explicit disc marker (see `part_marker_only` below).
 _DISC_RE = re.compile(r"[\s-](P|D|DISC)[\s-]?(\d+)(?:[\s-]OF[\s-]?(\d+))?$", re.IGNORECASE)
 _SEASON_KEYWORD_RE = re.compile(r"[\s-]SEASON[\s-]?(\d+)$", re.IGNORECASE)
+_SEASON_WORD_RE = re.compile(r"[\s-]SEASON[\s-](" + "|".join(_WORD_NUMBERS) + r")$", re.IGNORECASE)
 _SEASON_RE = re.compile(r"[\s-]S(\d+)$", re.IGNORECASE)
+# A trailing bracket holding nothing but a SEASON / DISC marker, as BDMT disc
+# names write it ("Suits: Season Seven\n(Disc 4)", "... [Disc Two]"). Only a
+# whole marker is unwrapped, so "(1979)" or "(Director's Cut)" stay title text.
+_MARKER_NUMBER = r"(?:\d+|" + "|".join(_WORD_NUMBERS) + r")"
+_BRACKETED_MARKER_RE = re.compile(
+    r"\s*[(\[]\s*((?:SEASON|DISC)[\s-]?" + _MARKER_NUMBER + r"(?:[\s-]OF[\s-]?\d+)?)\s*[)\]]$", re.IGNORECASE
+)
 # Bounded space run: an unbounded ` *` before SKU backtracks polynomially (ReDoS).
 # `\d*\b` (rather than a bare `\w*`) requires SKU to be its own token,
 # optionally followed by digits — "SKU1234" still strips, but "Skull" (which
@@ -82,6 +128,13 @@ def _clean_label(raw: str) -> str:
     for suffix in _BLURAY_SUFFIXES:
         s = s.replace(suffix, "")
     s = s.replace(".", " ").rstrip()
+    return _unwrap_bracketed_marker(s)
+
+
+def _unwrap_bracketed_marker(s: str) -> str:
+    """`... (Disc 4)` -> `... Disc 4`, so the trailing-marker rules below see it; any other text is returned as is."""
+    if m := _BRACKETED_MARKER_RE.search(s):
+        return f"{s[: m.start()]} {m.group(1)}"
     return s
 
 
@@ -107,7 +160,9 @@ def _split_disc(s: str) -> tuple[str, int | None, int | None, bool]:
 
 
 def _split_season(s: str) -> tuple[str, int | None]:
-    """A trailing `SEASON <n>` or `S<n>` marker: (the text before it, season). With no marker: (s, None)."""
+    """A trailing `SEASON <n>`, `SEASON <word>` or `S<n>` marker: (the text before it, season). With no marker: (s, None)."""
+    if m := _SEASON_WORD_RE.search(s):
+        return s[: m.start()], _WORD_NUMBERS[m.group(1).lower()]
     if m := _SEASON_KEYWORD_RE.search(s) or _SEASON_RE.search(s):
         return s[: m.start()], _bounded(m.group(1), 0, _SEASON_MAX)
     return s, None
@@ -116,6 +171,12 @@ def _split_season(s: str) -> tuple[str, int | None]:
 def _tidy_title(s: str) -> str:
     """The search title: hyphens as spaces, whitespace collapsed, trailing ` :,` trimmed, lower-cased."""
     return re.sub(r"\s+", " ", s.replace("-", " ")).strip().rstrip(" :,").lower()
+
+
+def _search_title(s: str) -> str:
+    """The tidied search title, or "" when it only names the disc format."""
+    title = _tidy_title(s)
+    return "" if names_no_title(title) else title
 
 
 def parse_label(raw: str) -> LabelHints:
@@ -136,4 +197,4 @@ def parse_label(raw: str) -> LabelHints:
             part_marker_only = False
     if total is not None and disc is not None and total < disc:
         total = None
-    return LabelHints(_tidy_title(s), season, disc, total, part_marker_only)
+    return LabelHints(_search_title(s), season, disc, total, part_marker_only)

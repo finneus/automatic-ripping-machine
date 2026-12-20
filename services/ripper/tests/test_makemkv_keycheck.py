@@ -253,7 +253,7 @@ def test_probe_outcome_valid_with_nonzero_exit_is_probe_failed():
 def test_probe_outcome_binary_expired_ignores_exit_code():
     assert mk._probe_outcome(MakemkvKeyState.BINARY_EXPIRED, 253) == (
         MakemkvKeyState.BINARY_EXPIRED,
-        "makemkvcon binary expired (MSG:5021); no key overrides — rebuild the ripper image",
+        "makemkvcon binary expired (MSG:5021); no key overrides it, rebuild the ripper image",
     )
 
 

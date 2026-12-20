@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import errno
 from collections.abc import Awaitable, Callable
 import logging
 import os
@@ -30,6 +31,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import col, select
 
 from arm_backend.config import Settings
+from arm_backend.raw_retention import prune_raw_after_sessions
 from arm_backend.log_safely import log_safely
 from arm_backend.transcode_task_events import (
     announce_completed,
@@ -47,6 +49,7 @@ from arm_common import (
     with_log_context,
 )
 from arm_common.fileops import CopyCancelled, move_tree, transcode_none, tree_size
+from arm_common.path_containment import is_relative_path
 
 if TYPE_CHECKING:
     from arm_backend.transcode_apply import AggregateOutcome
@@ -76,6 +79,24 @@ _cancel_events: dict[str, threading.Event] = {}
 # durable surface the Transcoder page reads) and published over WS.
 PROGRESS_INTERVAL_SECONDS = 2.0
 
+# A NAS share can drop its connection for a moment (an SMB reconnect). A `soft` CIFS mount then fails the write in
+# flight with one of these errors instead of waiting for the reconnect. The file copy has already removed its partial
+# file and kept the source, so it starts over after MOVE_RETRY_DELAY_SECONDS, at most MOVE_ATTEMPTS times in all.
+_DROPPED_CONNECTION_ERRNOS = frozenset(
+    {
+        errno.ECONNABORTED,
+        errno.ECONNRESET,
+        errno.ETIMEDOUT,
+        errno.EHOSTDOWN,
+        errno.EHOSTUNREACH,
+        errno.ENETDOWN,
+        errno.ENETUNREACH,
+        errno.ENETRESET,
+    }
+)
+MOVE_ATTEMPTS = 3
+MOVE_RETRY_DELAY_SECONDS = 30.0
+
 
 class _CopyProgress:
     """Bytes copied so far; written by the worker thread only.
@@ -93,6 +114,10 @@ class _CopyProgress:
             self.total = self._sizer()
             self._sizer = None
         self.done += n
+
+    def restart(self) -> None:
+        """Count from zero again, for a copy that starts over."""
+        self.done = 0
 
 
 def request_cancel(task_id: str) -> bool:
@@ -245,6 +270,8 @@ class _PassthroughRun:
             return None, "source track has no output_path on disk; rip not complete or raw deleted"
         if not self._task_output_path:
             return None, "task has no output_path"
+        if not is_relative_path(self._task_output_path):
+            return None, f"task output_path {self._task_output_path!r} leaves the media root"
         return await self._move(
             track, Path(self._track_output_path), Path(self._settings.MEDIA_ROOT) / self._task_output_path
         )
@@ -319,6 +346,8 @@ class _PassthroughRun:
         await self._db.commit()
         await self._log_terminal(fresh_task, size, error, previous_pct)
         await self._log_settled(outcome)
+        if self._application is not None:
+            await prune_raw_after_sessions(self._db, self._application.job_id, Path(self._settings.RAW_ROOT))
         return error is None
 
     async def _settle_application(self) -> AggregateOutcome | None:
@@ -529,10 +558,44 @@ def _move_and_chown(
 ) -> int:
     if not is_folder:
         progress.total = source.stat().st_size
-    size = mover(source, final, cancel=cancel, on_bytes=progress.add)
+    size = _move_retrying_a_dropped_share(mover, source, final, cancel, progress)
     if settings.ARM_TRANSCODE_PUID:
         _best_effort_chown(final, settings, tree=is_folder)
     return size
+
+
+def _move_retrying_a_dropped_share(
+    mover: Callable[..., int],
+    source: Path,
+    final: Path,
+    cancel: threading.Event,
+    progress: _CopyProgress,
+) -> int:
+    """Move a file or a folder, starting the copy over when the destination share dropped its connection under it.
+
+    Safe for both: a failed file copy removes its partial file, and a failed folder copy its staging folder, and both
+    keep the source. Any other error, or the last attempt's, propagates. A cancel during the wait stops it like a
+    cancel mid-copy.
+    """
+    attempt = 1
+    while True:
+        try:
+            return mover(source, final, cancel=cancel, on_bytes=progress.add)
+        except OSError as exc:
+            if attempt >= MOVE_ATTEMPTS or exc.errno not in _DROPPED_CONNECTION_ERRNOS:
+                raise
+            logger.warning(
+                "passthrough copy of %s lost the destination's connection (%s); starting over in %ss, attempt %d of %d",
+                source.name,
+                exc,
+                MOVE_RETRY_DELAY_SECONDS,
+                attempt + 1,
+                MOVE_ATTEMPTS,
+            )
+            progress.restart()
+            if cancel.wait(MOVE_RETRY_DELAY_SECONDS):
+                raise CopyCancelled(str(source)) from exc
+            attempt += 1
 
 
 def _best_effort_chown(final: Path, settings: Settings, *, tree: bool = False) -> None:

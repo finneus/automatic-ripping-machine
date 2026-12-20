@@ -76,6 +76,23 @@ def test_normalize_preserves_unicode_titles():
     assert normalize_volume_label("ＴＨＥ_ＭＡＴＲＩＸ_1999") == ("THE MATRIX", 1999)
 
 
+@pytest.mark.parametrize(
+    ("label", "expected"),
+    [
+        # #466: a number in the title is not the release year.
+        ("BLADE_RUNNER_2049", ("BLADE RUNNER 2049", None)),
+        ("2001_A_SPACE_ODYSSEY", ("2001 A SPACE ODYSSEY", None)),
+        ("1917", ("1917", None)),
+        ("THE_MATRIX_1999", ("THE MATRIX", 1999)),
+        ("Movie (2010)", ("Movie", 2010)),
+        ("MOVIE_1999_EXTENDED", ("MOVIE 1999 EXTENDED", None)),
+        ("DISC_21999", ("DISC 21999", None)),
+    ],
+)
+def test_normalize_takes_the_year_only_from_the_end_of_the_label(label: str, expected: tuple[str, int | None]):
+    assert normalize_volume_label(label) == expected
+
+
 @respx.mock
 async def test_dispatcher_dvd_tmdb_movie_hit():
     respx.get("https://api.themoviedb.org/3/search/movie").mock(
@@ -745,6 +762,33 @@ async def test_label_candidate_searched_when_the_label_hint_is_enabled():
         cfg = _config(disc_hint_sources=["bd_title", "label"], movie_sources=["tmdb"], episode_sources=["tmdb"])
         assert await dispatcher.identify(scan, cfg) is None
     assert searched == ["movie:HEAT", "tv:HEAT"]
+
+
+@pytest.mark.parametrize("label", ["LOGICAL_VOLUME_ID", "DVD_VIDEO", "VOLUME_ID", "NEW_VOLUME"])
+async def test_a_label_that_names_no_film_is_not_searched(label: str):
+    """An authoring tool's placeholder label names no film; only the hint title is searched."""
+    searched: list[str] = []
+
+    class Tmdb:
+        id = "tmdb"
+        media_types = frozenset({"movie", "tv"})
+        requires_key = None
+
+        def configured(self, cfg):
+            return None
+
+        async def search_title(self, cfg, kind, title, year):
+            searched.append(f"{kind}:{title}")
+            return None
+
+    async with httpx.AsyncClient() as client:
+        dispatcher = MetadataDispatcher(client, sources={"tmdb": Tmdb()})
+        scan = ScanResult(disc_type=DiscType.BLURAY, volume_label=label)
+        cfg = _config(disc_hint_sources=["bd_title", "label"], movie_sources=["tmdb"], episode_sources=["tmdb"])
+        assert await dispatcher.identify(scan, cfg) is None
+        assert searched == []
+        assert await dispatcher.identify(scan, cfg, title_hint="Heat") is None
+    assert searched == ["movie:Heat", "tv:Heat"]
 
 
 @respx.mock
