@@ -992,6 +992,26 @@ async def test_get_release_success(http_client):
 
 
 @respx.mock
+async def test_get_release_track_position_int_cannot_read_has_no_position(http_client):
+    # "²".isdigit() is True but int("²") raises: such a position must give no position, not a ValueError.
+    respx.get("https://musicbrainz.org/ws/2/release/mbid-sup").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "id": "mbid-sup",
+                "title": "Squared",
+                "media": [{"tracks": [{"position": "²", "title": "Two"}, {"position": "3", "title": "Three"}]}],
+            },
+        )
+    )
+    result = await MusicBrainzClient("armv3", http_client).get_release("mbid-sup")
+    assert result.payload["tracks"] == [
+        {"title": "Two", "length_ms": None, "disc_number": 1},
+        {"title": "Three", "position": 3, "length_ms": None, "disc_number": 1},
+    ]
+
+
+@respx.mock
 async def test_get_release_not_found(http_client):
     respx.get("https://musicbrainz.org/ws/2/release/missing").mock(return_value=httpx.Response(404))
     with pytest.raises(LookupError, match="release not found"):
