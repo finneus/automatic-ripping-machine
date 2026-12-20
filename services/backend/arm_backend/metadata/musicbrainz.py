@@ -176,13 +176,10 @@ class MusicBrainzClient:
             "tracks": tracks,
             **top,
         }
-        # The matched medium's position IS this disc's number — plumb it so
-        # the {disc} naming token resolves at apply time (transcode_apply
-        # reads job.disc_number and falls back to metadata_json["disc"]; without
-        # this fallback the token validates at save yet fails every real music
-        # apply of a job whose disc_number is unset).
-        if medium is not None and medium.get("position"):
-            payload["disc"] = medium["position"]
+        # The {disc} naming token reads job.disc_number and falls back to
+        # metadata_json["disc"]; it carries the same number as the tracks.
+        if medium is not None:
+            payload["disc"] = disc_number
 
         if toc is not None:
             payload["toc_match"] = "fuzzy"
@@ -221,7 +218,7 @@ class MusicBrainzClient:
         media = body.get("media") or []
         tracks: list[dict[str, Any]] = []
         for i, medium in enumerate(media):
-            tracks.extend(_extract_tracks(medium, i + 1))
+            tracks.extend(_extract_tracks(medium, _disc_number(medium, i + 1)))
         label_info = body.get("label-info") or []
         catalog_number = None
         if label_info and isinstance(label_info[0], dict):
@@ -318,15 +315,23 @@ def _join_artist_credit(credit: list[dict[str, Any]]) -> str:
     return "".join(parts).strip()
 
 
+def _disc_number(medium: dict[str, Any], index: int) -> int:
+    """A medium's disc number: its own `position`, else its 1-based index in the release's media."""
+    position = medium.get("position")
+    if isinstance(position, int) and not isinstance(position, bool) and position > 0:
+        return position
+    return index
+
+
 def _pick_medium_for_disc(media: list[dict[str, Any]], disc_id: str) -> tuple[dict[str, Any] | None, int]:
-    """Return (medium, 1-based disc_number) for the medium whose discs[].id matches
-    disc_id; fall back to (media[0], 1). (None, 1) when media is empty."""
+    """Return (medium, disc number) for the medium whose discs[].id matches
+    disc_id; fall back to media[0]. (None, 1) when media is empty."""
     for i, medium in enumerate(media):
         for disc in medium.get("discs") or []:
             if isinstance(disc, dict) and disc.get("id") == disc_id:
-                return medium, i + 1
+                return medium, _disc_number(medium, i + 1)
     if media:
-        return media[0], 1
+        return media[0], _disc_number(media[0], 1)
     return None, 1
 
 
@@ -396,9 +401,9 @@ def _pick_medium_for_toc(media: list[dict[str, Any]], toc: str | None) -> tuple[
             i, medium = min(matching, key=lambda im: _toc_distance(im[1], lengths))
         else:
             i, medium = matching[0]
-        return medium, i + 1
+        return medium, _disc_number(medium, i + 1)
     if media:
-        return media[0], 1
+        return media[0], _disc_number(media[0], 1)
     return None, 1
 
 

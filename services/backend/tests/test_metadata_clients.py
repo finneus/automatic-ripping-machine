@@ -213,6 +213,49 @@ async def test_musicbrainz_multi_disc_matches_by_disc_id(http_client):
     assert result.payload["disc"] == 2
 
 
+@pytest.mark.parametrize(
+    ("media", "disc"),
+    [
+        # disc 2 listed first: the medium's own position wins over its index
+        ([{"position": 2, "discs": [{"id": "d"}]}, {"position": 1, "discs": [{"id": "x"}]}], 2),
+        # no usable position: the 1-based index, on the tracks and the result alike
+        ([{"discs": [{"id": "x"}]}, {"position": "two", "discs": [{"id": "d"}]}], 2),
+        ([{"position": 0, "discs": [{"id": "d"}]}], 1),
+        ([{"position": True, "discs": [{"id": "d"}]}], 1),
+    ],
+)
+@respx.mock
+async def test_musicbrainz_disc_id_tracks_and_result_share_the_disc_number(http_client, media, disc):
+    for medium in media:
+        medium["tracks"] = [{"position": "1", "title": f"on {medium['discs'][0]['id']}"}]
+    respx.get("https://musicbrainz.org/ws/2/discid/d").mock(
+        return_value=httpx.Response(200, json={"releases": [{"id": "r", "title": "Box", "media": media}]})
+    )
+    result = await MusicBrainzClient("arm/test", http_client).lookup_disc_id("d")
+    assert result.payload["tracks"] == [{"title": "on d", "position": 1, "length_ms": None, "disc_number": disc}]
+    assert result.payload["disc"] == disc
+
+
+@respx.mock
+async def test_get_release_disc_numbers_come_from_each_medium_position(http_client):
+    respx.get("https://musicbrainz.org/ws/2/release/mbid-rev").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "id": "mbid-rev",
+                "title": "Reversed",
+                "media": [
+                    {"position": 2, "tracks": [{"position": "1", "title": "B"}]},
+                    {"position": 1, "tracks": [{"position": "1", "title": "A"}]},
+                    {"tracks": [{"position": "1", "title": "C"}]},
+                ],
+            },
+        )
+    )
+    p = (await MusicBrainzClient("armv3", http_client).get_release("mbid-rev")).payload
+    assert [(t["title"], t["disc_number"]) for t in p["tracks"]] == [("B", 2), ("A", 1), ("C", 3)]
+
+
 @respx.mock
 async def test_musicbrainz_single_disc_release_no_discs_array(http_client):
     """Single-disc releases sometimes omit the `discs[]` array on the
@@ -1483,6 +1526,17 @@ async def test_musicbrainz_toc_fuzzy_picks_medium_by_track_count(http_client):
     result = await MusicBrainzClient("arm/test", http_client).lookup_disc_id("abc", _TOC)
     assert result.payload["disc"] == 2
     assert result.payload["tracks"][0]["title"] == "two"
+
+
+@respx.mock
+async def test_musicbrainz_toc_fuzzy_release_without_media_has_no_tracks_and_no_disc(http_client):
+    respx.get("https://musicbrainz.org/ws/2/discid/abc").mock(return_value=httpx.Response(404))
+    respx.get("https://musicbrainz.org/ws/2/discid/-").mock(
+        return_value=httpx.Response(200, json={"releases": [_fuzzy_release("r1", "Box", media=[])]})
+    )
+    result = await MusicBrainzClient("arm/test", http_client).lookup_disc_id("abc", _TOC)
+    assert result.payload["tracks"] == []
+    assert "disc" not in result.payload
 
 
 @respx.mock
