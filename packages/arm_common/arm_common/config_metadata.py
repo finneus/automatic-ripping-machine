@@ -146,7 +146,7 @@ CONFIG_FIELD_META: list[ConfigFieldMeta] = [
         help=(
             "When off, a TV show match waits on the job page for you to confirm it and the disc is held with no "
             "countdown; every episode placement is then a guess too: still placed, shown amber, and it holds the "
-            "countdown. Ripping › Review first still holds every disc."
+            "countdown. Ripping > Review first still holds every disc."
         ),
         type="bool",
         editable=True,
@@ -170,7 +170,7 @@ CONFIG_FIELD_META: list[ConfigFieldMeta] = [
         label="Apply confident movie matches",
         help=(
             "When off, a movie match waits on the job page for you to confirm it and the disc is held with no "
-            "countdown. Ripping › Review first still holds every disc."
+            "countdown. Ripping > Review first still holds every disc."
         ),
         type="bool",
         editable=True,
@@ -193,7 +193,7 @@ CONFIG_FIELD_META: list[ConfigFieldMeta] = [
         label="Apply confident music matches",
         help=(
             "When off, an audio CD match waits on the job page for you to confirm it and the disc is held with no "
-            "countdown. Ripping › Review first still holds every disc."
+            "countdown. Ripping > Review first still holds every disc."
         ),
         type="bool",
         editable=True,

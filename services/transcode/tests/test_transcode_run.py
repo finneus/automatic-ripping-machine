@@ -322,7 +322,7 @@ async def test_long_error_is_clipped_and_returns_one(h: Harness) -> None:
     ((args, kwargs),) = h.fail_kwargs
     assert args == ("t1",)
     assert kwargs["last_error"] == m._clip_error(message)
-    assert kwargs["last_error"].startswith("…(truncated)…")
+    assert kwargs["last_error"].startswith("...(truncated)...")
     assert "complete" not in h.names()
     assert h.names()[-1] == "close"
 
