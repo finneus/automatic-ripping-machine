@@ -95,9 +95,9 @@ def resolve_title_body(
     _TITLE_CAP = 4000
     _BODY_CAP = 16000
     if len(title) > _TITLE_CAP:
-        title = title[:_TITLE_CAP] + "…"
+        title = title[:_TITLE_CAP] + "..."
     if len(body) > _BODY_CAP:
-        body = body[:_BODY_CAP] + "…"
+        body = body[:_BODY_CAP] + "..."
     return title, body
 
 
