@@ -78,19 +78,28 @@ class TitleHasher:
 
     async def finish(self, on_progress: OnVerifyProgress | None = None) -> None:
         """Wait for every submitted file, reporting progress while any remain."""
-        pending = [t for t in self._tasks if not t.done()]
+        pending = {t for t in self._tasks if not t.done()}
         if pending:
             logger.debug("verifying %d ripped file(s) still being hashed", len(pending))
-            gathered = asyncio.gather(*pending)
-            done_at_start = self._bytes_done
-            started = time.monotonic()
-            while not gathered.done():
-                if on_progress is not None:
-                    rate = _transfer_rate(self._bytes_done - done_at_start, time.monotonic() - started)
-                    await on_progress(self._bytes_done, self._bytes_total, rate)
-                await asyncio.wait({gathered}, timeout=VERIFY_PROGRESS_INTERVAL_SECONDS)
+            await self._report_until_settled(pending, on_progress)
         # Re-raise anything a `then` callback raised (a PATCH that gave up).
         await asyncio.gather(*self._tasks)
+
+    async def _report_until_settled(
+        self, pending: set[asyncio.Task[None]], on_progress: OnVerifyProgress | None
+    ) -> None:
+        """Report progress at an interval until every `pending` file is done or one has failed."""
+        done_at_start = self._bytes_done
+        started = time.monotonic()
+        failed = False
+        while pending and not failed:
+            if on_progress is not None:
+                rate = _transfer_rate(self._bytes_done - done_at_start, time.monotonic() - started)
+                await on_progress(self._bytes_done, self._bytes_total, rate)
+            done, pending = await asyncio.wait(
+                pending, timeout=VERIFY_PROGRESS_INTERVAL_SECONDS, return_when=asyncio.FIRST_EXCEPTION
+            )
+            failed = any(t.cancelled() or t.exception() is not None for t in done)
 
     def cancel(self) -> None:
         self._cancelled.set()

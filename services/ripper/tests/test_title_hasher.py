@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import gc
 import logging
 import threading
 from pathlib import Path
+from typing import Any
 
 from arm_ripper.rip import hashing
 from arm_ripper.rip.title_hasher import TitleHasher, _transfer_rate
@@ -100,3 +102,34 @@ async def test_hash_done_and_verify_lines_are_debug(tmp_path: Path, caplog) -> N
         await hasher.finish()
     lines = {r.getMessage().split()[0]: r.levelno for r in caplog.records}
     assert lines == {"sha256": logging.DEBUG, "verifying": logging.DEBUG}
+
+
+async def test_a_failed_report_ends_the_wait_once_and_leaves_no_unretrieved_exception(tmp_path: Path) -> None:
+    """The failure reaches the caller while another file is still waiting, and asyncio has nothing left to log."""
+    unretrieved: list[dict[str, Any]] = []
+    asyncio.get_running_loop().set_exception_handler(lambda _loop, context: unretrieved.append(context))
+    path = tmp_path / "t00.mkv"
+    path.write_bytes(b"abc")
+    hasher = TitleHasher()
+
+    async def gives_up(digest: str | None) -> None:
+        raise RuntimeError("backend gone")
+
+    async def never(digest: str | None) -> None:
+        await asyncio.Event().wait()
+
+    hasher.submit(path, 3, gives_up)
+    hasher.submit(path, 3, never)
+    # Not `pytest.raises`: it keeps the traceback, and with it every future of `finish`, alive past the collection.
+    error = ""
+    try:
+        await asyncio.wait_for(hasher.finish(), timeout=5)
+    except RuntimeError as exc:
+        error = str(exc)
+    assert error == "backend gone"
+    hasher.cancel()
+    del hasher  # its tasks hold the exception, whose traceback reaches back into `finish`
+    await asyncio.sleep(0.05)
+    gc.collect()
+    await asyncio.sleep(0)
+    assert unretrieved == []
