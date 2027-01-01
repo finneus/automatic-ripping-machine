@@ -29,14 +29,14 @@ with them (typically: mark FAILED with "skipped: below minlength").
 """
 
 import asyncio
-import contextlib
 import logging
 import re
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
 from arm_ripper.rip.makemkv_process import run_makemkvcon
-from arm_ripper.rip.makemkv_selection import keep_mvc_environment
+from arm_ripper.rip.makemkv_selection import selection_environment
 from arm_ripper.rip.makemkv_settle import RunWatch
 from arm_ripper.rip.makemkv_stream import (
     OnDiscProgress,
@@ -191,6 +191,7 @@ async def rip_disc(
     title: int | None = None,
     end_on_completion: bool = False,
     keep_3d: bool = False,
+    track_languages: Sequence[str] = (),
 ) -> RipDiscResult:
     """Rip every title with duration ≥ `minlength_seconds` from the disc
     in `device_path` to `output_dir`. Single makemkvcon invocation; the
@@ -220,7 +221,8 @@ async def rip_disc(
     of waiting for it to exit (see run_makemkvcon); the titles are attributed as for any other end.
 
     `keep_3d` runs makemkvcon with a selection that includes MVC video, so a 3D title keeps its dependent view
-    (see makemkv_selection); otherwise MakeMKV's own default selection applies.
+    (see makemkv_selection); `track_languages` keeps only these languages' audio and subtitle tracks. Without either,
+    MakeMKV's own default selection applies.
 
     Returns a `RipDiscResult` whose `titles` dict maps source title
     index to a RipResult. The dispatcher cross-references this with
@@ -258,7 +260,7 @@ async def rip_disc(
         on_disc_progress=on_disc_progress,
         on_title_done=on_title_done,
     )
-    with keep_mvc_environment() if keep_3d else contextlib.nullcontext() as env:
+    with selection_environment(track_languages, keep_3d) as env:
         error = await run_makemkvcon(
             cmd,
             state,

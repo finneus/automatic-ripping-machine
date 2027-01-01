@@ -180,6 +180,7 @@ class ConfigView(BaseModel):
     stages_copy: bool
     # Shortest title the scan lists and the rip writes, in seconds.
     min_title_length_seconds: int
+    preferred_audio_languages: list[str]
     # The MakeMKV scan timeout a drive uses unless it sets its own (read-only).
     default_scan_timeout_seconds: int
     # The scan idle limit a drive uses unless it sets its own (read-only).
@@ -252,6 +253,7 @@ class ConfigUpdateRequest(BaseModel):
     max_parallel_iso_rips: int | None = None
     max_parallel_stages: int | None = None
     min_title_length_seconds: int | None = None
+    preferred_audio_languages: list[str] | None = None
     transcode_enabled: bool | None = None
     makemkv_sdf_enabled: bool | None = None
     episode_sources: list[str] | None = None

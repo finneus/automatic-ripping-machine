@@ -1,9 +1,11 @@
 """Parse `makemkvcon -r info` robot output into the volume label, titles and disc type."""
 
 import re
+from collections import defaultdict
 from typing import Callable, Iterable
 
 from arm_common import DiscType
+from arm_common.languages import terminological
 from arm_common.schemas import ScanTitle
 
 _DURATION_RE = re.compile(r"^(\d+):(\d{1,2}):(\d{1,2})$")
@@ -59,6 +61,38 @@ def _to_int(value: str) -> int | None:
 
 _SEGMENT_MAP_CODE = 26
 
+# SINFO attribute codes this parser reads: the stream type (its code field says which: 6202 is audio) and the stream's
+# ISO 639-2 language code.
+_SINFO_TYPE = 1
+_SINFO_LANGUAGE = 3
+_AUDIO_STREAM = 6202
+
+
+def _to_language(value: str) -> str | None:
+    """A language code MakeMKV reported, as its terminological ISO 639-2 form; None when empty."""
+    return terminological(value) if value else None
+
+
+class _Streams:
+    """One title's audio streams and the language MakeMKV reports for each stream."""
+
+    def __init__(self) -> None:
+        self._audio: set[int] = set()
+        self._languages: dict[int, str | None] = {}
+
+    def add(self, stream: int, attribute: int, code: int, value: str) -> None:
+        """Keep a stream's type and language; other attributes are skipped."""
+        if attribute == _SINFO_TYPE and code == _AUDIO_STREAM:
+            self._audio.add(stream)
+        elif attribute == _SINFO_LANGUAGE:
+            self._languages[stream] = _to_language(value)
+
+    def audio_languages(self) -> list[str]:
+        """The audio streams' languages, each once, in stream order."""
+        found = (self._languages.get(stream) for stream in sorted(self._audio))
+        return list(dict.fromkeys(language for language in found if language is not None))
+
+
 # TINFO attribute code -> (title field, parser). A field is set only when its parser returns a value.
 _TINFO_FIELDS: dict[int, tuple[str, Callable[[str], int | str | list[int] | None]]] = {
     8: ("chapter_count", _to_int),
@@ -68,6 +102,7 @@ _TINFO_FIELDS: dict[int, tuple[str, Callable[[str], int | str | list[int] | None
     16: ("source_file", str),
     25: ("segment_count", _to_int),
     26: ("segment_map", _parse_segment_map),
+    28: ("metadata_language", _to_language),
     49: ("playlist_name", str),
 }
 
@@ -103,8 +138,8 @@ def _split_robot_line(raw: str) -> tuple[str, list[str]] | None:
     return msg_type, [f.strip() for f in rest.split(",")]
 
 
-def _scan_title(idx: int, entry: dict[str, object]) -> ScanTitle | None:
-    """The ScanTitle for one title's collected TINFO fields; None when it has no duration."""
+def _scan_title(idx: int, entry: dict[str, object], streams: _Streams) -> ScanTitle | None:
+    """The ScanTitle for one title's collected TINFO fields and streams; None when it has no duration."""
     duration_obj = entry.get("duration_seconds")
     if not isinstance(duration_obj, int):
         return None
@@ -115,6 +150,7 @@ def _scan_title(idx: int, entry: dict[str, object]) -> ScanTitle | None:
     segment_map_obj = entry.get("segment_map")
     playlist_name_obj = entry.get("playlist_name")
     angle_obj = entry.get("angle")
+    metadata_language_obj = entry.get("metadata_language")
     return ScanTitle(
         stereo_3d=entry.get("stereo_3d") is True,
         index=idx,
@@ -126,16 +162,19 @@ def _scan_title(idx: int, entry: dict[str, object]) -> ScanTitle | None:
         segment_map=segment_map_obj if isinstance(segment_map_obj, list) else None,
         angle=angle_obj if isinstance(angle_obj, int) else None,
         playlist_name=playlist_name_obj if isinstance(playlist_name_obj, str) else None,
+        audio_languages=streams.audio_languages(),
+        metadata_language=metadata_language_obj if isinstance(metadata_language_obj, str) else None,
     )
 
 
 class _InfoParser:
-    """Accumulates the disc label, the disc type and each title's TINFO fields from robot-mode lines."""
+    """Accumulates the disc label, the disc type and each title's TINFO fields and streams from robot-mode lines."""
 
     def __init__(self) -> None:
         self.volume_label: str | None = None
         self.mkv_disc_type: DiscType | None = None
         self.titles: dict[int, dict[str, object]] = {}
+        self.streams: defaultdict[int, _Streams] = defaultdict(_Streams)
 
     def feed(self, raw: str) -> None:
         """Route one line to its handler; other lines are ignored."""
@@ -147,6 +186,8 @@ class _InfoParser:
             self.on_cinfo(fields)
         elif msg_type == "TINFO" and len(fields) >= 4:
             self.on_tinfo(fields)
+        elif msg_type == "SINFO" and len(fields) >= 5:
+            self.on_sinfo(fields)
 
     def on_cinfo(self, fields: list[str]) -> None:
         try:
@@ -175,9 +216,20 @@ class _InfoParser:
                 if code == _SEGMENT_MAP_CODE and _has_dependent_views(value):
                     entry["stereo_3d"] = True
 
+    def on_sinfo(self, fields: list[str]) -> None:
+        try:
+            title, stream, attribute, code = (int(f) for f in fields[:4])
+        except ValueError:
+            return
+        self.streams[title].add(stream, attribute, code, _strip_quotes(",".join(fields[4:])))
+
     def scan_titles(self) -> list[ScanTitle]:
         """The titles with a duration, in index order."""
-        return [title for idx in sorted(self.titles) if (title := _scan_title(idx, self.titles[idx])) is not None]
+        return [
+            title
+            for idx in sorted(self.titles)
+            if (title := _scan_title(idx, self.titles[idx], self.streams[idx])) is not None
+        ]
 
 
 def parse_makemkvcon_info(
@@ -202,6 +254,9 @@ def parse_makemkvcon_info(
     - TINFO:t,26,... — clip numbers in play order (e.g. 508,501,503); a 3D title's are base/dependent pairs
                        (364/365,368/369): the base clips are kept and the title is stereo_3d
     - TINFO:t,15,... — angle of a multi-angle playlist (1-based)
+    - TINFO:t,28,... — metadata language of the title (`ger`)
+    - SINFO:t,s,1,6202,... — stream s of title t is an audio stream
+    - SINFO:t,s,3,...  — the stream's language code (`ger`, `eng`)
     - TINFO:t,49,... — playlist_name: the disc's own playlist name (e.g. FPL_MainFeature)
     TINFO 27 is the output file name and is not read.
 

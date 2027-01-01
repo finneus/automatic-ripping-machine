@@ -191,6 +191,7 @@ class DiscRip:
             end_on_completion=rip_start.end_on_completion_message,
             scan_min_length_seconds=floor,
             keep_3d_refs=frozenset(rip_start.keep_3d_refs),
+            track_languages=tuple(rip_start.track_languages),
         )
         self._resumes = 0
         # The titles the operator dropped mid-rip. The lock keeps a drop and a title's own report from crossing on

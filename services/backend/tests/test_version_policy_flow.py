@@ -346,10 +346,10 @@ async def test_selection_policy_reads_the_job_and_the_session_on_a_blu_ray_only(
         id=JOB_ID, drive_id="drv_x", disc_type=DiscType.BLURAY, status=JobStatus.AWAITING_REVIEW, tick_one_version=False
     )
     _park(db, job, _session(_preset(TranscodeTool.HANDBRAKE)))
-    assert await selection_policy(db, job) == {"tick_one_version": False, "prefer_stereo_3d": False}  # type: ignore[arg-type]
+    assert await selection_policy(db, job) == {"tick_one_version": False, "prefer_stereo_3d": False, "languages": []}  # type: ignore[arg-type]
     job.disc_type = DiscType.DVD
     job.tick_one_version = None
-    assert await selection_policy(db, job) == {"tick_one_version": True, "prefer_stereo_3d": None}  # type: ignore[arg-type]
+    assert await selection_policy(db, job) == {"tick_one_version": True, "prefer_stereo_3d": None, "languages": []}  # type: ignore[arg-type]
 
 
 # --- session apply ---

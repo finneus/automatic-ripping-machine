@@ -466,3 +466,35 @@ def test_3d_angles_info_matches_the_shared_scan_titles_fixture():
     )
     assert disc_type == DiscType.BLURAY and volume_label == "Feature 3D"
     assert [t.model_dump(mode="json") for t in titles] == expected
+
+
+def _title_with(*lines: str) -> ScanTitle:
+    _, titles, _ = parse_makemkvcon_info(['TINFO:0,9,0,"2:00:00"', *lines])
+    return titles[0]
+
+
+def test_audio_languages_are_terminological_codes_once_each_in_stream_order():
+    title = _title_with(
+        'SINFO:0,0,1,6201,"Video"',
+        'SINFO:0,0,3,0,"jpn"',
+        'SINFO:0,2,1,6202,"Audio"',
+        'SINFO:0,2,3,0,"eng"',
+        'SINFO:0,1,1,6202,"Audio"',
+        'SINFO:0,1,3,0,"ger"',
+        'SINFO:0,3,1,6202,"Audio"',
+        'SINFO:0,3,3,0,"eng"',
+        'SINFO:0,4,1,6202,"Audio"',
+        'SINFO:0,4,3,0,""',
+        'SINFO:0,5,1,6202,"Audio"',
+        'SINFO:0,5,6,0,"DTS"',
+    )
+    assert title.audio_languages == ["deu", "eng"]
+
+
+def test_metadata_language_is_the_titles_own_and_none_when_empty():
+    assert _title_with('TINFO:0,28,0,"ger"').metadata_language == "deu"
+    assert _title_with('TINFO:0,28,0,""').metadata_language is None
+
+
+def test_malformed_sinfo_lines_change_nothing():
+    assert _title_with('SINFO:0,x,1,6202,"Audio"', "SINFO:0,1,1,6202").audio_languages == []

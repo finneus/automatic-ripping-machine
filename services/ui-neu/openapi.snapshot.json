@@ -10268,6 +10268,20 @@
             ],
             "title": "Min Title Length Seconds"
           },
+          "preferred_audio_languages": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Preferred Audio Languages"
+          },
           "transcode_enabled": {
             "anyOf": [
               {
@@ -10714,6 +10728,13 @@
             "type": "integer",
             "title": "Min Title Length Seconds"
           },
+          "preferred_audio_languages": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Preferred Audio Languages"
+          },
           "default_scan_timeout_seconds": {
             "type": "integer",
             "title": "Default Scan Timeout Seconds"
@@ -10961,6 +10982,7 @@
           "max_parallel_stages",
           "stages_copy",
           "min_title_length_seconds",
+          "preferred_audio_languages",
           "default_scan_timeout_seconds",
           "default_scan_idle_timeout_seconds",
           "transcode_enabled",
@@ -19843,6 +19865,13 @@
             },
             "type": "array",
             "title": "Keep 3D Refs"
+          },
+          "track_languages": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Track Languages"
           }
         },
         "type": "object",
@@ -20182,6 +20211,24 @@
             "type": "boolean",
             "title": "Stereo 3D",
             "default": false
+          },
+          "audio_languages": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Audio Languages"
+          },
+          "metadata_language": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Metadata Language"
           }
         },
         "type": "object",
@@ -22754,6 +22801,17 @@
               }
             ],
             "title": "Output Path"
+          },
+          "sha256": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Sha256"
           },
           "size_bytes": {
             "anyOf": [

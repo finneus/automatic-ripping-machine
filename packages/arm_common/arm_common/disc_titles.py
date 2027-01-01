@@ -195,11 +195,26 @@ def _candidate_floor(scan: ScanResult) -> int:
     return MAKEMKV_MIN_TITLE_SECONDS if recorded is None else recorded
 
 
+def _with_makemkv_languages(titles: list[ScanTitle], makemkv_titles: Sequence[ScanTitle]) -> list[ScanTitle]:
+    """`titles` with the languages MakeMKV read for the same playlist (the playlist files name none); unchanged
+    before its titles arrive."""
+    by_source = {title.source_file: title for title in makemkv_titles}
+    return [
+        title
+        if (read := by_source.get(title.source_file)) is None
+        else title.model_copy(
+            update={"audio_languages": read.audio_languages, "metadata_language": read.metadata_language}
+        )
+        for title in titles
+    ]
+
+
 def scan_candidates(scan: ScanResult) -> list[ScanTitle]:
     """The titles tracks are built from: the structure's for a structure scan (down to the minimum MakeMKV lists
     titles with, so every candidate can have a MakeMKV title), else the scan's own."""
     if is_structure_scan(scan):
-        return titles_from_structure(scan.playlists, scan.clips, _candidate_floor(scan))
+        candidates = titles_from_structure(scan.playlists, scan.clips, _candidate_floor(scan))
+        return _with_makemkv_languages(candidates, scan.titles)
     return scan.titles
 
 

@@ -597,3 +597,80 @@ def test_a_pick_on_a_title_that_is_no_candidate_changes_nothing():
     plain = select_tracks_for_review(_JOB, _decoy_pair_scan(), preset)
     picked = select_tracks_for_review(_JOB, _decoy_pair_scan(), preset, picks=frozenset({"00999.mpls"}))
     assert [(t.title_class, t.excluded) for t in picked] == [(t.title_class, t.excluded) for t in plain]
+
+
+def _localised(
+    *variants: tuple[list[str], str | None], clips: list[list[int]] | None = None, seconds: list[int] | None = None
+) -> ScanResult:
+    """A Blu-ray that carries the film once per variant: (audio languages, MakeMKV's title language)."""
+    return ScanResult(
+        disc_type=DiscType.BLURAY,
+        titles=[
+            ScanTitle(
+                index=i,
+                duration_seconds=seconds[i] if seconds else 8400,
+                source_file=f"0080{i}.mpls",
+                segment_map=clips[i] if clips else [100 + i, 200 + i],
+                audio_languages=audio,
+                metadata_language=language,
+            )
+            for i, (audio, language) in enumerate(variants)
+        ],
+    )
+
+
+def _main(scan: ScanResult, *languages: str, preferred: frozenset[str] = frozenset()) -> list[str]:
+    preset = _preset(TrackSelection.MAIN_FEATURE)
+    return [t.source_ref for t in select_tracks("job_x", scan, preset, languages=languages, preferred=preferred)]
+
+
+def test_main_feature_is_the_variant_with_the_preferred_audio_in_order():
+    scan = _localised((["eng", "jpn"], None), (["eng", "deu"], None), (["deu", "fra", "ita"], None))
+    assert _main(scan, "eng", "deu") == ["1"]
+    assert _main(scan, "deu", "jpn") == ["2"]
+    assert _main(scan) == ["2"]
+
+
+def test_main_feature_with_equal_audio_is_the_one_makemkv_marks_with_the_first_language():
+    both = ["eng", "deu"]
+    scan = _localised((both, "fra"), (both, "eng"), (both, "deu"))
+    assert _main(scan, "deu", "eng") == ["2"]
+    assert _main(scan, "jpn", "eng") == ["1"]
+
+
+def test_main_feature_title_language_never_outweighs_the_audio():
+    assert _main(_localised((["eng"], "deu"), (["deu"], "eng")), "deu") == ["1"]
+
+
+def test_a_much_shorter_title_is_no_variant_of_the_main_feature():
+    scan = _localised((["eng"], None), (["deu"], None), (["deu"], None), seconds=[8400, 8340, 8339])
+    assert _main(scan, "deu") == ["1"]
+    assert _main(_localised((["eng"], None), (["deu"], None), seconds=[8400, 8339]), "deu") == ["0"]
+
+
+def test_without_languages_read_the_longest_title_stays_the_main_feature():
+    assert _main(_localised(([], None), ([], None), seconds=[8399, 8400]), "deu") == ["1"]
+
+
+@pytest.mark.parametrize("clips", [[[1, 2], [1, 2]], [[1, 2], [2, 1]]], ids=["same-order", "other-order"])
+def test_of_titles_playing_the_same_clips_the_one_with_the_preferred_audio_is_kept(clips: list[list[int]]):
+    scan = _localised((["eng", "jpn"], None), (["eng", "deu"], None), clips=clips)
+    assert _main(scan, "deu") == ["1"]
+    # A metadata source's own pick stands.
+    assert _main(scan, "deu", preferred=frozenset({"0"})) == ["0"]
+
+
+def test_copies_with_the_same_languages_keep_the_classifiers_pick():
+    scan = _localised((["eng"], None), (["eng"], None), clips=[[1, 2], [2, 1]])
+    assert _main(scan, "eng") == ["0"]
+
+
+def test_the_languages_reach_the_review_rip_start_and_miss_selections():
+    scan = _localised((["eng"], None), (["deu"], None))
+    preset = _preset(TrackSelection.MAIN_FEATURE)
+    for rows in (
+        select_tracks_for_review("job_x", scan, preset, languages=("deu",)),
+        select_rip_tracks("job_x", scan, preset, languages=("deu",)),
+        select_tracks_on_miss("job_x", scan, preset, MissTitlesKept.PRESET, languages=("deu",)),
+    ):
+        assert [t.source_ref for t in rows if not t.excluded] == ["1"]

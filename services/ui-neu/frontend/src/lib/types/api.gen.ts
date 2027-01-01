@@ -875,6 +875,10 @@ export type ConfigUpdateRequest = {
      */
     min_title_length_seconds?: number | null;
     /**
+     * Preferred Audio Languages
+     */
+    preferred_audio_languages?: Array<string> | null;
+    /**
      * Transcode Enabled
      */
     transcode_enabled?: boolean | null;
@@ -1053,6 +1057,10 @@ export type ConfigView = {
      * Min Title Length Seconds
      */
     min_title_length_seconds: number;
+    /**
+     * Preferred Audio Languages
+     */
+    preferred_audio_languages: Array<string>;
     /**
      * Default Scan Timeout Seconds
      */
@@ -5823,6 +5831,10 @@ export type RipStartResponse = {
      * Keep 3D Refs
      */
     keep_3d_refs?: Array<string>;
+    /**
+     * Track Languages
+     */
+    track_languages?: Array<string>;
 };
 
 /**
@@ -6008,6 +6020,14 @@ export type ScanTitle = {
      * Stereo 3D
      */
     stereo_3d?: boolean;
+    /**
+     * Audio Languages
+     */
+    audio_languages?: Array<string>;
+    /**
+     * Metadata Language
+     */
+    metadata_language?: string | null;
 };
 
 /**
@@ -7359,6 +7379,10 @@ export type TrackUpdateRequest = {
      * Output Path
      */
     output_path?: string | null;
+    /**
+     * Sha256
+     */
+    sha256?: string | null;
     /**
      * Size Bytes
      */

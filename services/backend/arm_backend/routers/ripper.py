@@ -7,6 +7,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import col, select
 
 from arm_backend import iso_prepare, job_events
+from arm_backend.audio_preference import rip_track_languages
 from arm_backend.job_views import job_view
 from arm_backend.auth import (
     require_drive_owner_by_job,
@@ -471,6 +472,7 @@ async def _rip_start_response(
         end_on_completion_message=await _end_on_completion(session, job),
         title_numbers=title_numbers(scan, tracks),
         keep_3d_refs=keep_3d_refs(scan, tracks, prefers_3d),
+        track_languages=await rip_track_languages(session, preset_id, job.disc_type),
     )
 
 

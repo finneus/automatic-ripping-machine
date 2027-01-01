@@ -51,6 +51,7 @@ FEATURED_NOTIFY_FIELDS: dict[str, tuple[str, ...]] = {
         "token_a",
         "token_b",
         "token_c",
+        "to",
         "format",
         "image",
         "footer",
@@ -61,6 +62,7 @@ FEATURED_NOTIFY_FIELDS: dict[str, tuple[str, ...]] = {
     ),
     "tgram": (
         "bot_token",
+        "to",
         "format",
         "image",
         "detect",
@@ -72,10 +74,11 @@ FEATURED_NOTIFY_FIELDS: dict[str, tuple[str, ...]] = {
         "content",
         "template",
     ),
-    "pbul": ("accesstoken", "format"),
+    "pbul": ("accesstoken", "to", "format"),
     "pover": (
         "user_key",
         "token",
+        "to",
         "format",
         "priority",
         "sound",
@@ -124,6 +127,7 @@ FEATURED_NOTIFY_FIELDS: dict[str, tuple[str, ...]] = {
     "matrixs": (
         "host",
         "token",
+        "to",
         "format",
         "image",
         "discovery",

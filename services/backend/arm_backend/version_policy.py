@@ -20,6 +20,7 @@ from typing import TypedDict
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import col, select
 
+from arm_backend.audio_preference import preferred_audio_languages
 from arm_backend.identify.resolve.claims import preferred_titles, record_preset_selection, revert_manual_track
 from arm_backend.identify.resolve.precedence import MANUAL
 from arm_backend.rip_preset_resolution import RipPresetUnavailable, load_routed_session, resolve_rip_preset_for_job
@@ -101,6 +102,7 @@ class SelectionPolicy(TypedDict):
 
     tick_one_version: bool
     prefer_stereo_3d: bool | None
+    languages: Sequence[str]
 
 
 def session_versions_default(sess: Session | None) -> bool:
@@ -132,11 +134,16 @@ async def pin_operator_versions(db: AsyncSession, job: Job) -> None:
 
 async def selection_policy(db: AsyncSession, job: Job) -> SelectionPolicy:
     """The job's policy for track selection. The 2D/3D rule needs the session only on a Blu-ray (only
-    there does the classifier pair a title with its twin); it reads the job's `effective_session`."""
+    there does the classifier pair a title with its twin); it reads the job's `effective_session`. The
+    preferred audio languages pick the main feature among its variants."""
     prefer = None
     if job.disc_type == DiscType.BLURAY:
         prefer = await prefers_stereo_3d(db, await effective_session(db, job))
-    return {"tick_one_version": ticks_one_version(job), "prefer_stereo_3d": prefer}
+    return {
+        "tick_one_version": ticks_one_version(job),
+        "prefer_stereo_3d": prefer,
+        "languages": await preferred_audio_languages(db),
+    }
 
 
 def version_set_refs(tracks: Sequence[Track]) -> frozenset[str]:

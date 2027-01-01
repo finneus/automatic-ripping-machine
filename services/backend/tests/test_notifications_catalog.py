@@ -205,6 +205,12 @@ def test_targets_field_is_none_without_a_targets_token() -> None:
     assert cat._targets_field(p) is None
 
 
+def test_targets_field_is_none_when_the_required_fields_already_ask_for_them() -> None:
+    tokens = {"targets": {"name": "Targets", "required": True}}
+    p = _FakePlugin(scheme="x", name="X", tokens=tokens, args={"to": {"alias_of": "targets"}})
+    assert cat._targets_field(p) is None
+
+
 def test_targets_field_handles_plugins_without_templates() -> None:
     p = _FakePlugin(scheme="x", name="X")
     p.template_args = None

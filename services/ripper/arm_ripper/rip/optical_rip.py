@@ -5,7 +5,7 @@ import asyncio
 import logging
 import shutil
 import time
-from collections.abc import Callable, Collection, Mapping
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -127,13 +127,14 @@ def _finished_file(output_dir: Path, title_idx: int, position: int) -> tuple[Pat
     return file_path, size
 
 
-def expected_output_size(track: TrackView, keep_3d: bool) -> int | None:
+def expected_output_size(track: TrackView, keep_3d: bool, track_languages: Sequence[str] = ()) -> int | None:
     """The size a finished output of `track` should reach, or None when the scan's figure does not apply.
 
     The scan's size for a 3D title counts its MVC dependent-view clips. A run that keeps MVC writes them, so the figure
     stands (and a 3D rip that lost the view lands under it). A run that drops MVC writes the base view only, and the
-    scan holds no base-only figure, so a 3D title ripped as 2D has no expected size to compare against."""
-    if track.stereo_3d and not keep_3d:
+    scan holds no base-only figure, so a 3D title ripped as 2D has no expected size to compare against. Nor has a rip
+    that keeps only some languages' tracks: the scan's figure counts them all."""
+    if track_languages or (track.stereo_3d and not keep_3d):
         return None
     return track.expected_size_bytes
 
@@ -160,9 +161,11 @@ class _OpticalRip:
         end_on_completion: bool = False,
         clock: Callable[[], float] = time.monotonic,
         keep_3d: bool = False,
+        track_languages: Sequence[str] = (),
     ) -> None:
         self._device_path = device_path
         self._keep_3d = keep_3d
+        self._track_languages = track_languages
         self._title = title
         self._end_on_completion = end_on_completion
         self._output_dir = output_dir
@@ -196,7 +199,7 @@ class _OpticalRip:
 
     def _audit(self, title_idx: int, track: TrackView, path: Path, size: int) -> None:
         """Log a finished output that looks short or unfinalised. Only logs: a failed check never fails the title."""
-        problems = suspect_output(path, size, expected_output_size(track, self._keep_3d))
+        problems = suspect_output(path, size, expected_output_size(track, self._keep_3d, self._track_languages))
         if problems:
             logger.warning("title %d output %s looks suspect: %s", title_idx, path.name, "; ".join(problems))
 
@@ -315,6 +318,7 @@ class _OpticalRip:
             title=self._title,
             end_on_completion=self._end_on_completion,
             keep_3d=self._keep_3d,
+            track_languages=self._track_languages,
         )
         _delete_skipped_outputs(self._output_dir, self._eligible, self._skipped)
         if disc_result.overall_error is None and self._drive_dropped():
@@ -486,6 +490,7 @@ async def rip_optical(
             end_on_completion=options.end_on_completion,
             cancels=cancels if cancels is not None else TitleCancels(),
             keep_3d_titles=keep_3d_titles,
+            track_languages=options.track_languages,
         )
         return
     await _OpticalRip(
@@ -502,6 +507,7 @@ async def rip_optical(
         drive_lost=drive_lost,
         end_on_completion=options.end_on_completion,
         keep_3d=bool(keep_3d_titles),
+        track_languages=options.track_languages,
     ).run()
 
 
@@ -546,6 +552,7 @@ class _TitleRun:
     end_on_completion: bool
     cancel: asyncio.Event
     keep_3d: bool
+    track_languages: Sequence[str]
 
     async def attempt(self, on_done: OnTrackDone) -> None:
         """Run makemkvcon once for the title, reporting its result through `on_done`. The operator dropping the title
@@ -584,6 +591,7 @@ class _TitleRun:
             title=self.title,
             end_on_completion=self.end_on_completion,
             keep_3d=self.keep_3d,
+            track_languages=self.track_languages,
         ).run()
 
 
@@ -657,6 +665,7 @@ async def _rip_each_title(
     end_on_completion: bool,
     cancels: TitleCancels,
     keep_3d_titles: Collection[int],
+    track_languages: Sequence[str],
 ) -> None:
     """One `mkv … <title>` per selected, unsettled eligible title, each into `output_dir/title-NN`, in source order.
 
@@ -706,6 +715,7 @@ async def _rip_each_title(
             end_on_completion=end_on_completion,
             cancel=cancels.event(track.id),
             keep_3d=idx in keep_3d_titles,
+            track_languages=track_languages,
         )
         await rip_title_with_retry(
             track=track,

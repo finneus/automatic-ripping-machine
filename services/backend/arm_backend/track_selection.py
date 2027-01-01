@@ -1,4 +1,5 @@
 import logging
+from collections.abc import Sequence
 from typing import NamedTuple
 
 from arm_common import MissTitlesKept, TrackStatus, DiscType, OutputMode, RipPreset, Track, TrackKind, TrackSelection
@@ -11,6 +12,7 @@ from arm_common.title_classes import (
     TitleClass,
     TitleVerdict,
     classify_titles,
+    decoy_pick,
     pick_version,
     promote,
 )
@@ -18,6 +20,8 @@ from arm_common.title_classes import (
 logger = logging.getLogger("arm_backend.track_selection")
 
 ALL_TRACKS_MIN_SECONDS = 60
+# Titles this close in length to the longest are variants of the same film (one per language group).
+LANGUAGE_VARIANT_SECONDS = 60
 
 
 class TrackSelectionError(ValueError):
@@ -118,6 +122,38 @@ def _clip_seconds(scan: ScanResult) -> dict[int, float] | None:
     return merged or None
 
 
+_LanguageFit = tuple[tuple[bool, ...], tuple[bool, ...], int]
+
+
+def _language_fit(title: ScanTitle, languages: Sequence[str]) -> _LanguageFit:
+    """How well a title's languages fit: which of `languages` its audio has (in order), then whether MakeMKV's title
+    language is one of them (in the same order; it tells apart variants that share their audio and differ in opening
+    text and credits), then how many audio languages it has."""
+    audio = tuple(language in title.audio_languages for language in languages)
+    metadata = tuple(title.metadata_language == language for language in languages)
+    return audio, metadata, len(set(title.audio_languages))
+
+
+def _best_fitting(group: Sequence[ScanTitle], languages: Sequence[str]) -> ScanTitle | None:
+    """The one title of `group` that fits `languages` best; None when several fit equally well."""
+    best = max(_language_fit(t, languages) for t in group)
+    fitting = [t for t in group if _language_fit(t, languages) == best]
+    return fitting[0] if len(fitting) == 1 else None
+
+
+def _with_language_picks(
+    preferred: frozenset[int], titles: Sequence[ScanTitle], languages: Sequence[str]
+) -> frozenset[int]:
+    """`preferred` plus, for each group of titles playing the same clips that holds none of them, the one whose
+    languages fit best: the copy the classifier keeps is then the one with the wanted audio."""
+    groups: dict[tuple[frozenset[int], bool], list[ScanTitle]] = {}
+    for title in titles:
+        groups.setdefault(decoy_pick(title), []).append(title)
+    open_groups = [g for g in groups.values() if len(g) > 1 and not preferred.intersection(t.index for t in g)]
+    picks = (_best_fitting(g, languages) for g in open_groups)
+    return preferred | {t.index for t in picks if t is not None}
+
+
 class _Classified(NamedTuple):
     """A scan's candidate titles, their title refs, the refs a metadata source prefers (as indexes) and the
     classifier's verdicts (`{}` off a Blu-ray, which leaves every title a candidate)."""
@@ -134,11 +170,13 @@ def _classified(
     prefer_stereo_3d: bool | None,
     rippable: frozenset[str] | None = None,
     picks: frozenset[str] = frozenset(),
+    languages: Sequence[str] = (),
 ) -> _Classified:
     """Classify the scan's candidates once. `preferred` are title refs; `prefer_stereo_3d` is the
     dimension of a 2D/3D twin pair that stays kept (None: the classifier's pick order decides); `rippable`
     are the refs MakeMKV lists (None before its list arrives), so the others are the classifier's unlisted
-    titles; `picks` are the refs the operator made the kept title of their group, applied to the verdicts."""
+    titles; `picks` are the refs the operator made the kept title of their group, applied to the verdicts;
+    `languages` pick the copy to keep where the metadata sources name none."""
     titles = scan_candidates(scan)
     refs = {t.index: track_ref(scan, t) for t in titles}
     preferred_indexes = frozenset(i for i, ref in refs.items() if ref in preferred)
@@ -147,7 +185,7 @@ def _classified(
         unlisted = frozenset() if rippable is None else frozenset(i for i, ref in refs.items() if ref not in rippable)
         verdicts = classify_titles(
             titles,
-            preferred=preferred_indexes,
+            preferred=_with_language_picks(preferred_indexes, titles, languages),
             clip_seconds=_clip_seconds(scan),
             prefer_stereo_3d=prefer_stereo_3d,
             unlisted=unlisted,
@@ -220,19 +258,30 @@ def _alternate_titles(
     ]
 
 
-def _main_feature(candidates: list[ScanTitle], verdicts: dict[int, TitleVerdict]) -> list[ScanTitle]:
+def _language_variant(longest: ScanTitle, pool: list[ScanTitle], languages: Sequence[str]) -> ScanTitle:
+    """The best fitting (`_language_fit`) of the titles in `pool` as long as `longest`, give or take
+    LANGUAGE_VARIANT_SECONDS; the longest, then the first, of equals."""
+    variants = [t for t in pool if longest.duration_seconds - t.duration_seconds <= LANGUAGE_VARIANT_SECONDS]
+    return max(variants, key=lambda t: (_language_fit(t, languages), t.duration_seconds))
+
+
+def _main_feature(
+    candidates: list[ScanTitle], verdicts: dict[int, TitleVerdict], languages: Sequence[str] = ()
+) -> list[ScanTitle]:
     """The longest candidate of at least MAIN_FEATURE_MIN_SECONDS, or the longest
-    of all when none is that long; when that title is an edition, every edition
-    of the disc (a stand-in for an edition MakeMKV cannot rip counts as that
-    edition). A longer title that is not an edition stays the feature: a pair
-    of shorter cuts elsewhere on the disc does not replace it."""
+    of all when none is that long, in the variant that fits `languages` best; when
+    that title is an edition, every edition of the disc (a stand-in for an edition
+    MakeMKV cannot rip counts as that edition). A longer title that is not an
+    edition stays the feature: a pair of shorter cuts elsewhere on the disc does
+    not replace it."""
     if not candidates:
         return []
-    eligible = [t for t in candidates if t.duration_seconds >= MAIN_FEATURE_MIN_SECONDS]
-    longest = max(eligible or candidates, key=lambda t: t.duration_seconds)
+    pool = [t for t in candidates if t.duration_seconds >= MAIN_FEATURE_MIN_SECONDS] or candidates
+    longest = max(pool, key=lambda t: t.duration_seconds)
     edition_indices = {i for i, v in verdicts.items() if v.title_class == TitleClass.EDITION}
     if _family(longest, verdicts) not in edition_indices:
-        return [longest]
+        singles = [t for t in pool if _family(t, verdicts) not in edition_indices]
+        return [_language_variant(longest, singles, languages)]
     return [t for t in candidates if _family(t, verdicts) in edition_indices]
 
 
@@ -281,6 +330,7 @@ def _select_video(
     classified: _Classified,
     rippable: frozenset[str] | None,
     tick_one_version: bool,
+    languages: Sequence[str],
 ) -> list[Track]:
     titles, refs, _, verdicts = classified
     if not titles:
@@ -289,7 +339,7 @@ def _select_video(
     candidates = _by_index(kept, alternates)
     rule = rip_preset.track_selection
     if rule == TrackSelection.MAIN_FEATURE:
-        picked = _with_versions(_main_feature(kept, verdicts), alternates, verdicts)
+        picked = _with_versions(_main_feature(kept, verdicts, languages), alternates, verdicts)
         return [_video_track(job_id, t, verdicts, refs) for t in picked]
     if rule == TrackSelection.ALL_TRACKS:
         return [
@@ -365,6 +415,7 @@ def select_tracks(
     rippable: frozenset[str] | None = None,
     tick_one_version: bool = True,
     prefer_stereo_3d: bool | None = None,
+    languages: Sequence[str] = (),
     picks: frozenset[str] = frozenset(),
 ) -> list[Track]:
     """Apply rip-preset track-selection rules to a scan. `preferred` are the
@@ -375,13 +426,15 @@ def select_tracks(
     False also takes the alternates (angles, copies, the other dimension),
     never duplicates or decoys. `prefer_stereo_3d` is the dimension of a 2D/3D
     twin pair that counts as the pick (None: the classifier's order decides).
-    `picks` are the refs the operator made the kept title of their group."""
+    `picks` are the refs the operator made the kept title of their group.
+    `languages` are the preferred audio languages, first one first: they pick the
+    main feature among its variants of the same length."""
     whole = _whole_disc_tracks(job_id, scan, rip_preset)
     if whole is not None:
         return whole
     if scan.disc_type in (DiscType.DVD, DiscType.BLURAY):
-        classified = _classified(scan, preferred, prefer_stereo_3d, rippable, picks)
-        return _select_video(rip_preset, job_id, classified, rippable, tick_one_version)
+        classified = _classified(scan, preferred, prefer_stereo_3d, rippable, picks, languages)
+        return _select_video(rip_preset, job_id, classified, rippable, tick_one_version, languages)
     if scan.disc_type == DiscType.CD:
         return _select_audio(scan, rip_preset, job_id)
     raise TrackSelectionError(f"cannot select tracks for disc_type={scan.disc_type}")
@@ -395,6 +448,7 @@ def preset_ticks(
     rippable: frozenset[str] | None = None,
     tick_one_version: bool = True,
     prefer_stereo_3d: bool | None = None,
+    languages: Sequence[str] = (),
 ) -> frozenset[str] | None:
     """The `source_ref`s the preset ticks for this scan and policy; None when the
     preset takes the disc whole and there is no per-title tick to compute."""
@@ -408,6 +462,7 @@ def preset_ticks(
         rippable=rippable,
         tick_one_version=tick_one_version,
         prefer_stereo_3d=prefer_stereo_3d,
+        languages=languages,
     )
     return frozenset(t.source_ref for t in tracks)
 
@@ -421,6 +476,7 @@ def select_tracks_for_review(
     rippable: frozenset[str] | None = None,
     tick_one_version: bool = True,
     prefer_stereo_3d: bool | None = None,
+    languages: Sequence[str] = (),
     picks: frozenset[str] = frozenset(),
 ) -> list[Track]:
     """Persist EVERY scanned title as a Track for the timed review gate, marking
@@ -443,9 +499,11 @@ def select_tracks_for_review(
         rows = [_audio_track(job_id, title) for title in scan.titles]
         kept_refs = {t.source_ref for t in _select_audio(scan, rip_preset, job_id)}
     else:
-        classified = _classified(scan, preferred, prefer_stereo_3d, rippable, picks)
+        classified = _classified(scan, preferred, prefer_stereo_3d, rippable, picks, languages)
         rows = _video_rows(job_id, classified)
-        kept_refs = {t.source_ref for t in _select_video(rip_preset, job_id, classified, rippable, tick_one_version)}
+        kept_refs = {
+            t.source_ref for t in _select_video(rip_preset, job_id, classified, rippable, tick_one_version, languages)
+        }
     for track in rows:
         track.excluded = track.source_ref not in kept_refs
     return rows
@@ -460,6 +518,7 @@ def select_rip_tracks(
     rippable: frozenset[str] | None = None,
     tick_one_version: bool = True,
     prefer_stereo_3d: bool | None = None,
+    languages: Sequence[str] = (),
 ) -> list[Track]:
     """The tracks rip-start stores for a disc no review has persisted yet.
 
@@ -481,6 +540,7 @@ def select_rip_tracks(
         rippable=rippable,
         tick_one_version=tick_one_version,
         prefer_stereo_3d=prefer_stereo_3d,
+        languages=languages,
     )
 
 
@@ -504,6 +564,7 @@ def select_tracks_on_miss(
     rippable: frozenset[str] | None = None,
     tick_one_version: bool = True,
     prefer_stereo_3d: bool | None = None,
+    languages: Sequence[str] = (),
     picks: frozenset[str] = frozenset(),
 ) -> list[Track]:
     """Tracks for a disc that missed identification. `ALL` keeps every film-level
@@ -521,6 +582,7 @@ def select_tracks_on_miss(
             rippable=rippable,
             tick_one_version=tick_one_version,
             prefer_stereo_3d=prefer_stereo_3d,
+            languages=languages,
             picks=picks,
         )
     whole = _whole_disc_tracks(job_id, scan, rip_preset)
@@ -529,7 +591,7 @@ def select_tracks_on_miss(
     if scan.disc_type == DiscType.CD:
         return _audio_tracks(job_id, scan)
     return _film_level_tracks(
-        job_id, _classified(scan, preferred, prefer_stereo_3d, rippable, picks), tick_one_version, rippable
+        job_id, _classified(scan, preferred, prefer_stereo_3d, rippable, picks, languages), tick_one_version, rippable
     )
 
 

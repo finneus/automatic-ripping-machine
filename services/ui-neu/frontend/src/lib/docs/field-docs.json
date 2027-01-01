@@ -25,6 +25,11 @@
     "config.RAW_ROOT": {
       "none": "Container path fixed by the installer's mounts; read-only here."
     },
+    "config.audio_languages": {
+      "type": "internal",
+      "page": "guide/configuring-arm",
+      "section": "Rip / transcode behaviour"
+    },
     "config.auto_rip_on_insert": {
       "type": "internal",
       "page": "guide/configuring-arm",
@@ -173,6 +178,11 @@
       "page": "guide/configuring-arm",
       "section": "Rip / transcode behaviour"
     },
+    "config.preferred_audio_languages": {
+      "type": "internal",
+      "page": "guide/configuring-arm",
+      "section": "Rip / transcode behaviour"
+    },
     "config.provider_settings": {
       "none": "Each provider setting links its own documentation (the provider list's doc_url)."
     },
@@ -211,6 +221,11 @@
       "page": "guide/configuring-arm",
       "section": "Identification"
     },
+    "config.subtitle_languages": {
+      "type": "internal",
+      "page": "guide/configuring-arm",
+      "section": "Rip / transcode behaviour"
+    },
     "config.transcode_capable": {
       "type": "internal",
       "page": "guide/configuring-arm",
@@ -231,22 +246,12 @@
       "page": "guide/configuring-arm",
       "section": "Rip / transcode behaviour"
     },
-    "config.transcode_ten_bit": {
-      "type": "internal",
-      "page": "guide/configuring-arm",
-      "section": "Rip / transcode behaviour"
-    },
     "config.transcode_language_lists": {
       "type": "internal",
       "page": "guide/configuring-arm",
       "section": "Rip / transcode behaviour"
     },
-    "config.audio_languages": {
-      "type": "internal",
-      "page": "guide/configuring-arm",
-      "section": "Rip / transcode behaviour"
-    },
-    "config.subtitle_languages": {
+    "config.transcode_ten_bit": {
       "type": "internal",
       "page": "guide/configuring-arm",
       "section": "Rip / transcode behaviour"
@@ -772,6 +777,10 @@
       "type": "external",
       "url": "https://appriseit.com/services/matrix/#parameter-breakdown"
     },
+    "notify.matrixs.to": {
+      "type": "external",
+      "url": "https://appriseit.com/services/matrix/#parameter-breakdown"
+    },
     "notify.matrixs.token": {
       "type": "external",
       "url": "https://appriseit.com/services/matrix/#parameter-breakdown"
@@ -844,6 +853,10 @@
       "type": "external",
       "url": "https://appriseit.com/services/pushbullet/#parameter-breakdown"
     },
+    "notify.pbul.to": {
+      "type": "external",
+      "url": "https://appriseit.com/services/pushbullet/#parameter-breakdown"
+    },
     "notify.pover.e2ee": {
       "type": "external",
       "url": "https://appriseit.com/services/pushover/#parameter-breakdown"
@@ -869,6 +882,10 @@
       "url": "https://appriseit.com/services/pushover/#parameter-breakdown"
     },
     "notify.pover.sound": {
+      "type": "external",
+      "url": "https://appriseit.com/services/pushover/#parameter-breakdown"
+    },
+    "notify.pover.to": {
       "type": "external",
       "url": "https://appriseit.com/services/pushover/#parameter-breakdown"
     },
@@ -917,6 +934,10 @@
       "url": "https://appriseit.com/services/slack/#parameter-breakdown"
     },
     "notify.slack.timestamp": {
+      "type": "external",
+      "url": "https://appriseit.com/services/slack/#parameter-breakdown"
+    },
+    "notify.slack.to": {
       "type": "external",
       "url": "https://appriseit.com/services/slack/#parameter-breakdown"
     },
@@ -969,6 +990,10 @@
       "url": "https://appriseit.com/services/telegram/#parameter-breakdown"
     },
     "notify.tgram.template": {
+      "type": "external",
+      "url": "https://appriseit.com/services/telegram/#parameter-breakdown"
+    },
+    "notify.tgram.to": {
       "type": "external",
       "url": "https://appriseit.com/services/telegram/#parameter-breakdown"
     },

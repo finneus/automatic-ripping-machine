@@ -16,8 +16,9 @@ from arm_ripper.rip.makemkv_selection import (
     DEFAULT_SELECTION,
     KEEP_MVC_SELECTION,
     SELECTION_KEY,
-    keep_mvc_environment,
     keep_mvc_selection,
+    language_selection,
+    selection_environment,
 )
 from arm_ripper.rip.makemkv_settle import suspect_output
 from arm_ripper.rip.optical_rip import expected_output_size
@@ -92,7 +93,8 @@ def test_the_keep_environment_patches_a_customised_selection_line(
         '  app_DefaultSelectionString = "-sel:all,+sel:(eng|nolang),-sel:mvcvideo,=100:all"\r\napp_Key = "T-key"\r\n'
     )
     monkeypatch.setenv("HOME", str(home))
-    with keep_mvc_environment() as env:
+    with selection_environment([], keep_3d=True) as env:
+        assert env is not None
         conf = (Path(env["HOME"]) / ".MakeMKV" / "settings.conf").read_text()
     assert conf == (f'{SELECTION_KEY} = "-sel:all,+sel:(eng|nolang),+sel:mvcvideo,=100:all"\napp_Key = "T-key"\n')
 
@@ -100,7 +102,8 @@ def test_the_keep_environment_patches_a_customised_selection_line(
 def test_the_keep_environment_selects_mvc_in_a_private_home_and_leaves_the_shared_settings(shared_home: Path) -> None:
     shared_conf = shared_home / ".MakeMKV" / "settings.conf"
     before = shared_conf.read_text()
-    with keep_mvc_environment() as env:
+    with selection_environment([], keep_3d=True) as env:
+        assert env is not None
         run_home = Path(env["HOME"])
         conf = (run_home / ".MakeMKV" / "settings.conf").read_text().splitlines()
         assert conf == ['app_Key = "T-key"', f'{SELECTION_KEY} = "{KEEP_MVC_SELECTION}"']
@@ -256,8 +259,52 @@ def test_a_3d_rip_that_lost_its_mvc_view_is_suspect_and_a_2d_rip_of_the_title_is
 
 def test_the_keep_environment_works_without_shared_settings(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("HOME", str(tmp_path / "empty-home"))
-    with keep_mvc_environment() as env:
+    with selection_environment([], keep_3d=True) as env:
+        assert env is not None
         files = sorted(p.name for p in (Path(env["HOME"]) / ".MakeMKV").iterdir())
         conf = (Path(env["HOME"]) / ".MakeMKV" / "settings.conf").read_text()
     assert files == ["settings.conf"]
     assert conf == f'{SELECTION_KEY} = "{KEEP_MVC_SELECTION}"\n'
+
+
+ENG_DEU = "-sel:all,+sel:audio&(eng|deu|ger|nolang|single),+sel:subtitle&(eng|deu|ger),-sel:mvcvideo,=100:all,-10:(eng)"
+
+
+def test_the_language_selection_lists_both_codes_of_a_language_and_puts_the_first_first() -> None:
+    assert language_selection(["eng", "deu"]) == ENG_DEU
+    assert language_selection(["deu"]).endswith("=100:all,-10:(deu|ger)")
+
+
+@pytest.mark.parametrize("keep_3d", [False, True])
+def test_the_languages_replace_the_shared_selection_and_keep_mvc_only_for_3d(shared_home: Path, keep_3d: bool) -> None:
+    with selection_environment(["eng", "deu"], keep_3d=keep_3d) as env:
+        assert env is not None
+        conf = (Path(env["HOME"]) / ".MakeMKV" / "settings.conf").read_text().splitlines()
+    wanted = keep_mvc_selection(ENG_DEU) if keep_3d else ENG_DEU
+    assert conf == ['app_Key = "T-key"', f'{SELECTION_KEY} = "{wanted}"']
+
+
+def test_a_rip_with_neither_keeps_the_shared_settings() -> None:
+    with selection_environment([], keep_3d=False) as env:
+        assert env is None
+
+
+@pytest.mark.parametrize("per_title", [False, True])
+async def test_the_track_languages_reach_every_makemkvcon_run(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, per_title: bool
+) -> None:
+    rig = _Rig(monkeypatch)
+    options = RipOptions(per_title=per_title, track_languages=("eng", "deu"))
+    await rig.rip(tmp_path, [_track(1), _track(2)], options)
+    assert [c["track_languages"] for c in rig.calls] == [("eng", "deu")] * (2 if per_title else 1)
+
+
+async def test_makemkvcon_runs_with_the_languages_selection(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, shared_home: Path
+) -> None:
+    run = await _run_rip_disc(monkeypatch, tmp_path, keep_3d=False, track_languages=("eng", "deu"))
+    assert ENG_DEU in run["conf"]
+
+
+def test_a_rip_of_some_languages_has_no_size_to_check() -> None:
+    assert expected_output_size(_track(1), keep_3d=False, track_languages=("eng",)) is None

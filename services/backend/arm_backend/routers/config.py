@@ -56,6 +56,7 @@ from arm_backend.min_title_length import min_title_length_seconds
 from arm_backend.notifications.url_composer import redact_apprise_url
 from arm_backend.session_drain import redrain_parked_applications
 from arm_common import Config, Job, JobStatus, User
+from arm_common.languages import preferred_languages
 from arm_common.config_metadata import CONFIG_FIELD_META
 from arm_common.enums import (
     DeinterlaceBehaviour,
@@ -156,6 +157,7 @@ def _to_view(cfg: Config) -> CommonConfigView:
         max_parallel_iso_rips=int(cfg.max_parallel_iso_rips or 1),
         max_parallel_stages=int(cfg.max_parallel_stages or 1),
         min_title_length_seconds=min_title_length_seconds(cfg),
+        preferred_audio_languages=preferred_languages(cfg.preferred_audio_languages),
         default_scan_timeout_seconds=DEFAULT_SCAN_TIMEOUT_SECONDS,
         default_scan_idle_timeout_seconds=DEFAULT_SCAN_IDLE_TIMEOUT_SECONDS,
         # None-coerce covers rows/fixtures predating the column (NULL = enabled).

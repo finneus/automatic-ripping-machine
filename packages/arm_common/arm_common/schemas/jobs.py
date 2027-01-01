@@ -548,6 +548,9 @@ class RipStartResponse(BaseModel):
     # transcode). MakeMKV's default selection drops that view, so the ripper adds it for these titles; every other
     # title rips under MakeMKV's own default.
     keep_3d_refs: list[str] = Field(default_factory=list)
+    # The languages whose audio and subtitle tracks the rip keeps (terminological ISO 639-2 codes, first one first).
+    # Empty keeps MakeMKV's default selection: no preferred languages, an archive preset, a CD, or an older backend.
+    track_languages: list[str] = Field(default_factory=list)
 
 
 # The one definition of apply/fan-out skip reasons — the backend engine

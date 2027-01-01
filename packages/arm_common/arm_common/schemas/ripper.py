@@ -94,6 +94,11 @@ class ScanTitle(BaseModel):
     angle: int | None = None
     # A 3D title: its play items have MVC dependent-view clips (the base and dependent views are ripped together).
     stereo_3d: bool = False
+    # The title's audio languages as MakeMKV lists them, terminological ISO 639-2 codes in stream order.
+    audio_languages: list[str] = Field(default_factory=list)
+    # MakeMKV's metadata language of the title (TINFO 28), terminological ISO 639-2. A disc that carries the film once
+    # per language, with the same audio but its own opening text and credits, tells the playlists apart by it.
+    metadata_language: str | None = None
 
 
 # The algo names of the disc fingerprints a scan carries: a DVD's pydvdid CRC64, TheDiscDB's content hash, and the

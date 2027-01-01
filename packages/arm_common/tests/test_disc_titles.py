@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import pytest
-from arm_common.disc_titles import parse_title_ref, title_ref, titles_from_structure
-from arm_common.schemas import BdClip, BdPlaylist
+from arm_common.disc_titles import parse_title_ref, scan_candidates, title_ref, titles_from_structure
+from arm_common.enums import DiscType
+from arm_common.schemas import BdClip, BdPlaylist, ScanResult, ScanTitle
 
 MIN_SECONDS = 120
 
@@ -216,3 +217,23 @@ def test_title_ref_round_trip() -> None:
 def test_parse_title_ref_rejects_malformed_refs(ref: str) -> None:
     with pytest.raises(ValueError, match="title ref"):
         parse_title_ref(ref)
+
+
+def test_structure_candidates_take_makemkvs_languages_once_its_titles_are_in() -> None:
+    scan = ScanResult(
+        disc_type=DiscType.BLURAY,
+        playlists=[_playlist("00800.mpls", [1], [6000.0]), _playlist("00801.mpls", [2], [6000.0])],
+    )
+    assert [t.audio_languages for t in scan_candidates(scan)] == [[], []]
+    read = ScanTitle(
+        index=0,
+        duration_seconds=6000,
+        source_file="00801.mpls",
+        audio_languages=["eng", "deu"],
+        metadata_language="deu",
+    )
+    candidates = scan_candidates(scan.model_copy(update={"titles": [read]}))
+    assert [(t.source_file, t.audio_languages, t.metadata_language) for t in candidates] == [
+        ("00800.mpls", [], None),
+        ("00801.mpls", ["eng", "deu"], "deu"),
+    ]

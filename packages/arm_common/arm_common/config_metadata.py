@@ -1,5 +1,6 @@
 from pydantic import BaseModel
 
+from arm_common.languages import AUDIO_LANGUAGE_LABELS
 from arm_common.enums import MissMediaType, MissTitlesKept, PreviouslyRippedAction
 
 
@@ -377,6 +378,21 @@ CONFIG_FIELD_META: list[ConfigFieldMeta] = [
         "title list and its files always match. A session can raise it but not lower it. 0 to 3600 seconds.",
         type="int",
         editable=True,
+    ),
+    ConfigFieldMeta(
+        key="preferred_audio_languages",
+        group="Ripping",
+        tier="operator",
+        label="Preferred audio languages",
+        help="When a disc holds the film several times at the same length (one per language group), the main "
+        "feature is the one with these audio languages, in this order; between variants with the same audio, the one "
+        "MakeMKV marks with the first of these languages (its opening text and credits). With none ticked, the "
+        "variant with the most audio languages wins. The rip also keeps only audio and subtitle tracks in these "
+        "languages (plus untagged audio and a disc's only audio track); with none ticked it keeps MakeMKV's default.",
+        type="ranked",
+        editable=True,
+        enum_values=list(AUDIO_LANGUAGE_LABELS),
+        enum_labels=AUDIO_LANGUAGE_LABELS,
     ),
     ConfigFieldMeta(
         key="max_parallel_iso_rips",
