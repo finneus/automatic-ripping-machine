@@ -30,7 +30,11 @@ def _build_engine(url: str, **pool: int) -> AsyncEngine:
     if clean_url.startswith("postgresql://"):
         clean_url = "postgresql+asyncpg://" + clean_url[len("postgresql://") :]
 
-    return create_async_engine(clean_url, echo=False, future=True, connect_args=connect_args, **pool)
+    # pool_pre_ping: a database restart closes every pooled connection, so each one is tested on checkout and a
+    # dead one replaced, instead of the next query failing with "connection is closed".
+    return create_async_engine(
+        clean_url, echo=False, future=True, connect_args=connect_args, pool_pre_ping=True, **pool
+    )
 
 
 engine = _build_engine(settings.DATABASE_URL)
