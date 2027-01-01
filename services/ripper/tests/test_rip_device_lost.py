@@ -571,19 +571,20 @@ def test_resumable_is_false_for_an_iso_source(tmp_path: Path) -> None:
 def test_done_fields_carries_every_reported_field_in_order() -> None:
     """A result with every field becomes a DONE patch holding all of them, in a fixed key order."""
     result = RipResult(ok=True, output_path=Path("/x/a.mkv"), size_bytes=5, duration_seconds=7)
-    fields = disc_rip_module._done_fields(result)
-    assert list(fields) == ["status", "output_path", "size_bytes", "duration_seconds"]
+    fields = disc_rip_module._done_fields(result, "ab12")
+    assert list(fields) == ["status", "output_path", "size_bytes", "duration_seconds", "sha256"]
     assert fields == {
         "status": TrackStatus.DONE,
         "output_path": "/x/a.mkv",
         "size_bytes": 5,
         "duration_seconds": 7,
+        "sha256": "ab12",
     }
 
 
 def test_done_fields_without_reported_fields_is_only_done() -> None:
     """A result that reported nothing becomes a patch holding just the DONE status."""
-    assert disc_rip_module._done_fields(RipResult(ok=True)) == {"status": TrackStatus.DONE}
+    assert disc_rip_module._done_fields(RipResult(ok=True), None) == {"status": TrackStatus.DONE}
 
 
 def test_progress_payload_without_stats_is_the_percentage_only() -> None:
@@ -789,6 +790,7 @@ async def test_a_ripped_titles_done_line_is_debug(caplog) -> None:
     dr._kept = set()
     dr._settled = set()
     dr._backend = _PatchSpy()
+    dr._hasher = None
     with caplog.at_level(logging.DEBUG, logger="arm_ripper.job_controller"):
         await dr._record_ripped(track, result)
     done = [r for r in caplog.records if r.getMessage().startswith("track trk_0 done")]

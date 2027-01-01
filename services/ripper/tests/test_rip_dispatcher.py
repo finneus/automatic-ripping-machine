@@ -244,6 +244,7 @@ def _stub_rip_disc(
         title: int | None = None,
         end_on_completion: bool = False,
         keep_3d: bool = False,
+        track_languages: Any = (),
     ) -> RipDiscResult:
         if captured is not None:
             captured["title"] = title

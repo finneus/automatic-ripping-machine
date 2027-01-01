@@ -9,6 +9,7 @@ from arm_ripper.scan.makemkv_info import (
     _split_robot_line,
     _parse_segment_map,
     _scan_title,
+    _Streams,
     _to_int,
     parse_makemkvcon_info,
 )
@@ -241,7 +242,7 @@ def test_to_int_parses_ints_and_returns_none_otherwise():
 
 
 def test_tinfo_fields_covers_exactly_the_known_codes():
-    assert set(_TINFO_FIELDS) == {8, 9, 11, 15, 16, 25, 26, 49}
+    assert set(_TINFO_FIELDS) == {8, 9, 11, 15, 16, 25, 26, 28, 49}
 
 
 def test_later_unparseable_chapter_count_keeps_the_earlier_valid_one():
@@ -251,11 +252,11 @@ def test_later_unparseable_chapter_count_keeps_the_earlier_valid_one():
 
 
 def test_scan_title_without_a_duration_is_none():
-    assert _scan_title(0, {"chapter_count": 4}) is None
+    assert _scan_title(0, {"chapter_count": 4}, _Streams()) is None
 
 
 def test_scan_title_with_a_non_int_duration_is_none():
-    assert _scan_title(0, {"duration_seconds": "60"}) is None
+    assert _scan_title(0, {"duration_seconds": "60"}, _Streams()) is None
 
 
 def test_scan_title_builds_the_exact_scan_title_from_a_full_entry():
@@ -268,7 +269,7 @@ def test_scan_title_builds_the_exact_scan_title_from_a_full_entry():
         "segment_map": [12],
         "playlist_name": "SF_Trailer",
     }
-    assert _scan_title(2, entry) == ScanTitle(
+    assert _scan_title(2, entry, _Streams()) == ScanTitle(
         index=2,
         duration_seconds=60,
         chapter_count=4,
@@ -290,7 +291,7 @@ def test_scan_title_maps_wrongly_typed_optional_values_to_none():
         "segment_map": "12",
         "playlist_name": 3,
     }
-    assert _scan_title(1, entry) == ScanTitle(index=1, duration_seconds=60)
+    assert _scan_title(1, entry, _Streams()) == ScanTitle(index=1, duration_seconds=60)
 
 
 def test_on_cinfo_code_1_sets_disc_type_only_while_unset():

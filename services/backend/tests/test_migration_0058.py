@@ -12,8 +12,8 @@ _REV = "0058_drop_track_sha256"
 
 
 def test_0058_keeps_the_column_in_both_directions() -> None:
-    assert "sha256 " not in _render_sql(_PARENT, _REV)
-    assert "sha256 " not in _render_sql(_REV, _PARENT, downgrade=True)
+    assert "ALTER TABLE tracks" not in _render_sql(_PARENT, _REV)
+    assert "ALTER TABLE tracks" not in _render_sql(_REV, _PARENT, downgrade=True)
 
 
 def test_0058_matches_the_model() -> None:

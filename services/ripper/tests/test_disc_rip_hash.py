@@ -91,6 +91,7 @@ def _rip(backend: _Backend, raw: Path, *, hash_titles: bool = True, ws: _Ws | No
             end_on_completion_message=False,
             job_id=_JOB,
             rip_preset_id="rpr",
+            rip_invocation=None,
             tracks=[_track(0)],
             title_numbers={"0": 0},
         ),
