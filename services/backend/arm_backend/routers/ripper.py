@@ -929,6 +929,8 @@ def _start_track(track: Track, req: TrackUpdateRequest) -> None:
 def _finish_track(track: Track, req: TrackUpdateRequest) -> None:
     if req.output_path is not None:
         track.output_path = req.output_path
+    if req.sha256 is not None:
+        track.sha256 = req.sha256
     if req.size_bytes is not None:
         track.size_bytes = req.size_bytes
     if req.duration_seconds is not None:

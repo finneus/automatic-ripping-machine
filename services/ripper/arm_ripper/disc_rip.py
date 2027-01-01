@@ -20,6 +20,7 @@ from arm_ripper.eject import Ejector
 from arm_ripper.rip import RipResult, rip_all
 from arm_ripper.rip.options import RipOptions
 from arm_ripper.rip.title_cancel import TitleCancels
+from arm_ripper.rip.title_hasher import TitleHasher
 from arm_ripper.rip.track_callbacks import TrackTransfer, TransferStats
 from arm_ripper.source import is_file_source
 from arm_ripper.ws_client import WSClient
@@ -66,9 +67,9 @@ def _skipped_ids(tracks: list[TrackView]) -> set[str]:
     return {t.id for t in tracks if t.status in UNRIPPED_TRACK_STATUSES}
 
 
-def _done_fields(result: RipResult) -> dict[str, object]:
+def _done_fields(result: RipResult, digest: str | None) -> dict[str, object]:
     """The track patch for a finished title: DONE, plus each of its output path, size and duration that the
-    rip reported."""
+    rip reported, and its sha256 when there is one."""
     fields: dict[str, object] = {"status": TrackStatus.DONE}
     if result.output_path is not None:
         fields["output_path"] = str(result.output_path)
@@ -76,6 +77,8 @@ def _done_fields(result: RipResult) -> dict[str, object]:
         fields["size_bytes"] = result.size_bytes
     if result.duration_seconds is not None:
         fields["duration_seconds"] = result.duration_seconds
+    if digest is not None:
+        fields["sha256"] = digest
     return fields
 
 
@@ -141,6 +144,7 @@ class DiscRip:
         device_path: str,
         rip_start: RipStartResponse,
         restart_resume: bool = False,
+        hash_titles: bool = False,
     ) -> None:
         self._backend = backend
         self._ws = ws
@@ -196,6 +200,10 @@ class DiscRip:
         self._settled: set[str] = set(self._skip)
         # What dropped titles' reads left in the current pass, removed once it ends (`_discard_after_pass`).
         self._dropped_outputs: list[Path] = []
+        # Computes each title's sha256 beside the rip; None with `ARM_HASH_TITLES` off.
+        self._hasher = TitleHasher() if hash_titles else None
+        # The title handed to the hasher last: the "verifying" progress is reported on it.
+        self._last_hashed: TrackView | None = None
 
     async def cancel_title(self, track_id: str, outcome: TrackStatus) -> None:
         """Drop a title from the rip with `outcome` (CANCELLED or SKIPPED): mark the track so, and stop or skip its
@@ -253,11 +261,21 @@ class DiscRip:
         return self._resumable and (self._lost.is_set() or self._drive_gone(self._rip_path))
 
     async def _record_ripped(self, track: TrackView, result: RipResult) -> None:
-        """Keep a ripped title's file and patch the track DONE."""
-        if result.output_path is not None:
-            self._kept.add(Path(result.output_path))
+        """Keep a ripped title's file and report it DONE: at once, or once its file is hashed."""
+        path = None if result.output_path is None else Path(result.output_path)
+        if path is not None:
+            self._kept.add(path)
         self._settled.add(track.id)
-        await self._backend.patch_track(track.id, **_done_fields(result))
+        if self._hasher is None or path is None or not path.is_file():
+            await self._report_done(track, result, None)
+            return
+        # DONE waits for the hash: the backend may move or delete the raw file as soon as the track is DONE.
+        self._last_hashed = track
+        self._hasher.submit(path, result.size_bytes or 0, functools.partial(self._report_done, track, result))
+
+    async def _report_done(self, track: TrackView, result: RipResult, digest: str | None) -> None:
+        """Patch a ripped title's track DONE, with its sha256 when it was hashed."""
+        await self._backend.patch_track(track.id, **_done_fields(result, digest))
         logger.debug(
             "track %s done size=%s duration=%s",
             track.id,
@@ -356,8 +374,27 @@ class DiscRip:
                         await self._backend.patch_track(track.id, status=TrackStatus.IN_PROGRESS)
                     await self._backend.patch_track(track.id, status=TrackStatus.FAILED, last_error=reason)
 
+    async def _on_verify_progress(self, done: int, total: int, rate: float | None) -> None:
+        """Report how far the files still being hashed after the rip are, on the title hashed last."""
+        if self._last_hashed is not None:
+            stats: TransferStats = {"bytes_done": done, "bytes_total": total, "rate_bps": rate}
+            await self._on_track_progress(self._last_hashed, min(done / total, 1.0) if total else 0.0, stats)
+
     async def run(self) -> None:
-        """Rip the disc through its resumes, then finish it."""
+        """Rip the disc through its resumes, wait for the titles still being hashed, then finish it."""
+        try:
+            await self._rip_through_resumes()
+            if self._hasher is not None:
+                await self._hasher.finish(self._on_verify_progress)
+        except BaseException:
+            # Abandoned mid-rip (CancelledError) or a PATCH that gave up: stop hashing files about to be wiped.
+            if self._hasher is not None:
+                self._hasher.cancel()
+            raise
+        await self._finish()
+
+    async def _rip_through_resumes(self) -> None:
+        """Rip the disc, once more on the drive's new node each time it drops off the bus and comes back."""
         self._output_dir.mkdir(parents=True, exist_ok=True)
         # A restart the boot probe did not resume reaches here through plain rip-start (the idle heartbeat) with
         # settled titles and no flag; their files must stay all the same.
@@ -380,8 +417,6 @@ class DiscRip:
                 await self._fail_unfinished()
                 break
             self._prepare_resume(returned)
-
-        await self._finish()
 
     async def _run_pass(self) -> None:
         """One pass over the disc on its current node (`mkv all`, or per title as the job's rip invocation says), with a

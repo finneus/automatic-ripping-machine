@@ -1,7 +1,7 @@
-"""Drop `tracks.sha256`: track content hashing is gone.
+"""Keep `tracks.sha256`: the fork's ripper stores each title's digest in it.
 
-Staged and moved files are checked by size, so nothing writes or reads
-the digest. Downgrade re-adds the column, nullable and empty.
+Upstream's revision of this id drops the column. The fork keeps it, with the
+digests already stored, so this step changes nothing in either direction.
 
 Revision ID: 0058_drop_track_sha256
 Revises: 0057_track_stages
@@ -10,9 +10,6 @@ Create Date: 2026-11-29
 
 from typing import Sequence, Union
 
-import sqlalchemy as sa
-from alembic import op
-
 revision: str = "0058_drop_track_sha256"
 down_revision: Union[str, None] = "0057_track_stages"
 branch_labels: Union[str, Sequence[str], None] = None
@@ -20,8 +17,8 @@ depends_on: Union[str, Sequence[str], None] = None
 
 
 def upgrade() -> None:
-    op.drop_column("tracks", "sha256")
+    pass
 
 
 def downgrade() -> None:
-    op.add_column("tracks", sa.Column("sha256", sa.String(), nullable=True))
+    pass

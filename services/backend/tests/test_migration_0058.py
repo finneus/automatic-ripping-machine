@@ -1,5 +1,5 @@
-"""0058_drop_track_sha256: the column goes, parity with the model. Rendered offline like
-test_migration_chain, so no database is needed."""
+"""0058_drop_track_sha256 in the fork: the column and its digests stay. Rendered offline like test_migration_chain, so
+no database is needed."""
 
 from __future__ import annotations
 
@@ -11,15 +11,10 @@ _PARENT = "0057_track_stages"
 _REV = "0058_drop_track_sha256"
 
 
-def test_0058_drops_the_column() -> None:
-    assert "ALTER TABLE tracks DROP COLUMN sha256" in _render_sql(_PARENT, _REV)
-
-
-def test_0058_downgrade_re_adds_a_nullable_column() -> None:
-    sql = _render_sql(_REV, _PARENT, downgrade=True)
-    assert "ALTER TABLE tracks ADD COLUMN sha256 VARCHAR" in sql
-    assert "NOT NULL" not in sql
+def test_0058_keeps_the_column_in_both_directions() -> None:
+    assert "sha256 " not in _render_sql(_PARENT, _REV)
+    assert "sha256 " not in _render_sql(_REV, _PARENT, downgrade=True)
 
 
 def test_0058_matches_the_model() -> None:
-    assert "sha256" not in Track.__table__.columns
+    assert Track.__table__.columns["sha256"].nullable

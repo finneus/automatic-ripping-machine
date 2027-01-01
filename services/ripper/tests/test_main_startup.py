@@ -224,6 +224,7 @@ def _record_controller(monkeypatch):
     monkeypatch.setattr(main, "JobController", recorder)
     monkeypatch.setattr(main.settings, "ARM_MIN_LENGTH_SECONDS", 77)
     monkeypatch.setattr(main.settings, "ARM_PROBE_TIMEOUT_SECONDS", 900.0)
+    monkeypatch.setattr(main.settings, "ARM_HASH_TITLES", False)
     return calls, built
 
 
@@ -238,6 +239,7 @@ def test_build_controller_source_mode_never_times_out_resolution(monkeypatch) ->
                 "ws": ws,
                 "device_path": handle,
                 "default_min_length_seconds": 77,
+                "hash_titles": False,
                 "probe_timeout_seconds": 900.0,
                 "resolution_timeout": None,
             },
@@ -252,7 +254,13 @@ def test_build_controller_drive_mode_leaves_resolution_timeout_to_the_default(mo
     assert calls == [
         (
             (client, "drv_1"),
-            {"ws": ws, "device_path": handle, "default_min_length_seconds": 77, "probe_timeout_seconds": 900.0},
+            {
+                "ws": ws,
+                "device_path": handle,
+                "default_min_length_seconds": 77,
+                "hash_titles": False,
+                "probe_timeout_seconds": 900.0,
+            },
         )
     ]
     assert "resolution_timeout" not in calls[0][1]
