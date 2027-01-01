@@ -7522,6 +7522,22 @@ export type TrackView = {
 };
 
 /**
+ * TranscodeCleanupResult
+ *
+ * What `POST /api/transcodes/cleanup` removed: the number of finished tasks deleted, and any per-task errors.
+ */
+export type TranscodeCleanupResult = {
+    /**
+     * Deleted
+     */
+    deleted: number;
+    /**
+     * Errors
+     */
+    errors: Array<string>;
+};
+
+/**
  * TranscodeLogAck
  *
  * The next line number the backend expects from this instance.
@@ -11257,6 +11273,22 @@ export type StreamTranscodeLogApiTranscodesTaskIdLogGetResponses = {
      */
     200: unknown;
 };
+
+export type CleanupFinishedTranscodesApiTranscodesCleanupPostData = {
+    body?: never;
+    path?: never;
+    query?: never;
+    url: '/api/transcodes/cleanup';
+};
+
+export type CleanupFinishedTranscodesApiTranscodesCleanupPostResponses = {
+    /**
+     * Successful Response
+     */
+    200: TranscodeCleanupResult;
+};
+
+export type CleanupFinishedTranscodesApiTranscodesCleanupPostResponse = CleanupFinishedTranscodesApiTranscodesCleanupPostResponses[keyof CleanupFinishedTranscodesApiTranscodesCleanupPostResponses];
 
 export type DeleteTranscodeApiTranscodesTaskIdDeleteData = {
     body?: never;

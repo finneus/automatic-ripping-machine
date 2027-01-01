@@ -42,7 +42,7 @@ from arm_common import Gpu, SessionApplication, Track, TranscodePool, TranscodeT
 from arm_common.enums import transcode_task_blocks_job_delete
 from arm_common.encoders import gpu_is_usable
 from arm_common.models import TranscodeTask
-from arm_common.schemas import TranscodeStatsView, TranscodeTaskView, TranscodeWorkerView
+from arm_common.schemas import TranscodeCleanupResult, TranscodeStatsView, TranscodeTaskView, TranscodeWorkerView
 
 router = APIRouter(prefix="/api/transcodes", tags=["transcodes"])
 
@@ -279,6 +279,29 @@ async def stream_transcode_log(
     if body is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"no transcoder log for task {task_id}")
     return Response(content=body, media_type="application/x-ndjson")
+
+
+_FINISHED_STATUSES = (TranscodeTaskStatus.DONE, TranscodeTaskStatus.FAILED)
+
+
+@router.post("/cleanup", response_model=TranscodeCleanupResult)
+async def cleanup_finished_transcodes(
+    request: Request,
+    _: User = Depends(require_writer),
+    db: AsyncSession = Depends(get_session),
+) -> TranscodeCleanupResult:
+    """Delete every finished (done or failed) transcode task, each as `DELETE /{task_id}` deletes one; queued and
+    running tasks are left alone. Backs the Files page's "Clean up transcoder jobs" action."""
+    rows = (
+        (await db.execute(select(TranscodeTask).where(col(TranscodeTask.status).in_(_FINISHED_STATUSES))))
+        .scalars()
+        .all()
+    )
+    hub = getattr(request.app.state, "ws_hub", None)
+    for row in rows:
+        await delete_task_row(db, hub, row, Path(settings.MEDIA_ROOT))
+    await db.commit()
+    return TranscodeCleanupResult(deleted=len(rows), errors=[])
 
 
 @router.delete("/{task_id}", status_code=status.HTTP_204_NO_CONTENT)

@@ -212,6 +212,7 @@ from arm_common.schemas.transcoder import (
     RegisterTranscoderResponse,
     TranscodeLogAck,
     TranscodeLogBatch,
+    TranscodeCleanupResult,
     TranscodeStatsView,
     TranscodeWorkerView,
 )
@@ -528,6 +529,7 @@ __all__ = [
     "TrackIdentityView",
     "TranscodeLogAck",
     "TranscodeLogBatch",
+    "TranscodeCleanupResult",
     "TranscodeStatsView",
     "TranscodeTaskView",
     "TranscodeWorkerView",

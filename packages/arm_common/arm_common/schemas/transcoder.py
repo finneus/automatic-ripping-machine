@@ -215,6 +215,13 @@ class EncoderAvailabilityView(BaseModel):
     reason: str | None
 
 
+class TranscodeCleanupResult(BaseModel):
+    """What `POST /api/transcodes/cleanup` removed: the number of finished tasks deleted, and any per-task errors."""
+
+    deleted: int
+    errors: list[str]
+
+
 class TranscodeWorkerView(BaseModel):
     task_id: str
     claimed_by: str | None = None
