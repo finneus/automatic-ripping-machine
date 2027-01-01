@@ -30,6 +30,7 @@ from arm_backend.drive_scanner import DriveScanner
 from arm_backend.log_tailer import LogTailer
 from arm_backend.notification_dispatcher import MessageDispatcher
 from arm_backend.notifications.apprise_listener import AppriseListener
+from arm_backend.notifications.apprise_log_redaction import install_apprise_log_redaction
 from arm_backend.notifications.apprise_notifier import RealAppriseNotifier
 from arm_backend.notifications.bash_listener import BashListener
 from arm_backend.notifications.inbox_listener import InboxListener
@@ -81,6 +82,7 @@ from arm_backend.ws.router import router as ws_router
 from arm_common import Config, configure_service_logging
 
 configure_service_logging("arm-backend", level=settings.ARM_LOG_LEVEL)
+install_apprise_log_redaction()
 logger = logging.getLogger("arm_backend")
 
 

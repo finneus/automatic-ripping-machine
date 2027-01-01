@@ -131,6 +131,10 @@ _ENCODED_SECRET_QUERY_PARAM = re.compile(
 )
 
 
+# A Telegram bot token in a URL path: `/bot123456:ABC.../sendMessage`.
+_BOT_TOKEN_PATH = re.compile(r"(/bot)\d+(?::|%3a)[a-z0-9_-]+", re.IGNORECASE)
+
+
 def redact_secrets(text: str) -> str:
     """Mask the value of secret-bearing query params (`apikey=`, `token=`, ...) in `text`.
 
@@ -138,6 +142,7 @@ def redact_secrets(text: str) -> str:
     `Authorization` headers, URL userinfo) are out of scope.
     """
     text = _SECRET_QUERY_PARAM.sub(lambda m: f"{m.group(1)}=***", text)
+    text = _BOT_TOKEN_PATH.sub(r"\1***", text)
     return _ENCODED_SECRET_QUERY_PARAM.sub(lambda m: f"{m.group(1)}%3D***", text)
 
 
