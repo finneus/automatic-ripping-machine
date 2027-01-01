@@ -349,11 +349,12 @@ def test_scan_failed_is_a_scan_error_with_its_fields() -> None:
 
 
 def test_info_command_requests_progress_on_stdout() -> None:
-    assert _info_command("/dev/sr0", 120)[:6] == [
+    assert _info_command("/dev/sr0", 120)[:7] == [
         "makemkvcon",
         "-r",
         "--cache=1",
         "--progress=-stdout",
+        "--noscan",
         "--minlength=120",
         "info",
     ]

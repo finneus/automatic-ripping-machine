@@ -43,6 +43,12 @@ def is_file_source(path: str) -> bool:
     return is_iso_source(path) or is_folder_source(path)
 
 
+# Keeps makemkvcon to the source it was given. Without it MakeMKV probes every optical drive it can see at start-up,
+# and a probe of a drive another ripper is reading can block in SG_IO for minutes: the scan or rip stalls until its
+# timeout although its own drive is idle. MakeMKV's usage text: don't access any media during disc scan.
+MAKEMKV_OWN_SOURCE_ONLY = "--noscan"
+
+
 def makemkv_source_url(path: str) -> str:
     """Build the `dev:<device>`, `iso:<file>` or `file:<folder>` URL MakeMKV expects.
 

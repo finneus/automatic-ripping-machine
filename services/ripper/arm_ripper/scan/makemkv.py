@@ -15,7 +15,7 @@ from arm_common.schemas.ripper import CRC64_ALGO, MATRIX256_ALGO, THEDISCDB_ALGO
 from arm_ripper.scan.disc_probe import DiscProbe, probe_disc
 from arm_ripper.scan.layout import probe_layout
 from arm_ripper.scan.makemkv_info import parse_makemkvcon_info
-from arm_ripper.source import makemkv_source_url
+from arm_ripper.source import MAKEMKV_OWN_SOURCE_ONLY, makemkv_source_url
 
 logger = logging.getLogger("arm_ripper.scan.makemkv")
 
@@ -90,6 +90,7 @@ def _info_command(device_path: str, min_title_length_seconds: int) -> list[str]:
         "-r",
         "--cache=1",
         "--progress=-stdout",
+        MAKEMKV_OWN_SOURCE_ONLY,
         f"--minlength={min_title_length_seconds}",
         "info",
         makemkv_source_url(device_path),
