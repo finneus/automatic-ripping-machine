@@ -1,4 +1,6 @@
-import type { JobView } from '$lib/types/api.gen';
+import type { JobView, RipInvocation, RipMethod } from '$lib/types/api.gen';
+import { providerIdLink } from '$lib/settings/provider-labels';
+import { metadataProviders } from '$lib/stores/metadata-providers.svelte';
 import { statusLabel } from '$lib/jobs/status-format';
 import { readJobMetadata, type JobMetadata } from '$lib/jobs/metadata';
 import { discTypeLabel } from '$lib/jobs/type';
@@ -18,6 +20,8 @@ export interface MetadataField {
 	empty?: boolean;
 	/** The job field an admin edits in place in this cell. */
 	edit?: EditableJobField;
+	/** The CD music field an admin edits in place in this cell, as text. */
+	textEdit?: 'artist' | 'album';
 	/** The raw value the editor starts from ('' when unset); `value` stays the display form. */
 	raw?: string;
 }
@@ -46,6 +50,12 @@ function editableNumberField(label: string, edit: EditableJobField, value: numbe
 	};
 }
 
+/** How the rip read the disc: "Full disc" or "Per title", and "(Auto)" when the job's method chose it. */
+function ripMethodFact(invocation: RipInvocation, method: RipMethod | null | undefined): string {
+	const read = invocation === 'per_title' ? 'Per title' : 'Full disc';
+	return method === 'auto' ? `${read} (Auto)` : read;
+}
+
 function baseFields(job: JobView, drives?: Record<string, DriveSummary> | null): MetadataField[] {
 	const fields: MetadataField[] = [
 		{ label: 'Disc Type', value: discTypeLabel(job.disc_type) },
@@ -53,6 +63,9 @@ function baseFields(job: JobView, drives?: Record<string, DriveSummary> | null):
 		editableNumberField('Year', 'year', job.year),
 		{ label: 'Drive', value: driveLabel(job.drive_id, drives), mono: true }
 	];
+	if (job.rip_invocation) {
+		fields.push({ label: 'Rip method', value: ripMethodFact(job.rip_invocation, job.rip_method) });
+	}
 	if (job.resumed_from_crash) {
 		fields.push({ label: 'Recovery', value: 'Resumed from crash' });
 	}
@@ -70,12 +83,12 @@ function stateLabel(job: JobView, parked: string | null): string {
 	return parked ? 'Waiting' : 'Waiting for session';
 }
 
-function stateFields(job: JobView, sessionNames?: Map<string, string>, transcodeEnabled = true): MetadataField[] {
+function stateFields(job: JobView, sessionNames?: Map<string, string>): MetadataField[] {
 	// A ripped job that is waiting for the operator is live (it can still change)
 	// but nothing is running, so it is neither "In progress" nor "Finished". A
 	// job with a parked session is not waiting for one: the Session row below
 	// names the session that is waiting.
-	const parked = parkedSessionLine(job, sessionNames ?? new Map(), transcodeEnabled);
+	const parked = parkedSessionLine(job, sessionNames ?? new Map());
 	const fields: MetadataField[] = [{ label: 'State', value: stateLabel(job, parked) }];
 	if (parked) fields.push({ label: 'Session', value: parked });
 	return fields;
@@ -100,18 +113,17 @@ function posterFields(job: JobView): MetadataField[] {
 	return [];
 }
 
+/** One cell per provider id the job has, in the provider list's order, labelled and linked as the list says. A CD
+ * shows only the ids of music providers; a disc only those of the others. */
 function externalIdFields(md: JobMetadata, discType: JobView['disc_type']): MetadataField[] {
-	const fields: MetadataField[] = [];
-	if (md.imdb_id && discType !== 'cd') {
-		fields.push({ label: 'IMDb', value: md.imdb_id, link: `https://www.imdb.com/title/${md.imdb_id}` });
-	}
-	if (md.tmdb_id) {
-		fields.push({ label: 'TMDB', value: md.tmdb_id, link: `https://www.themoviedb.org/movie/${md.tmdb_id}` });
-	}
-	if (md.tvdb_id) {
-		fields.push({ label: 'TVDB', value: md.tvdb_id, link: `https://www.thetvdb.com/dereferrer/series/${md.tvdb_id}` });
-	}
-	return fields;
+	const ids = md.external_ids ?? {};
+	const music = discType === 'cd';
+	return metadataProviders.list
+		.filter((p) => p.id_key && ids[p.id_key] && p.kinds.includes('music') === music)
+		.map((p) => {
+			const id = ids[p.id_key as string];
+			return { label: p.id_label ?? p.label, value: id, link: providerIdLink(p, id, ids) };
+		});
 }
 
 function metadataJsonFields(job: JobView, tv: boolean): MetadataField[] {
@@ -129,11 +141,17 @@ function metadataJsonFields(job: JobView, tv: boolean): MetadataField[] {
 			raw: job.season != null ? String(job.season) : ''
 		});
 	}
-	if (md.artist) {
-		fields.push({ label: 'Artist', value: md.artist });
-	}
-	if (md.album) {
-		fields.push({ label: 'Album', value: md.album });
+	if (job.disc_type === 'cd') {
+		// A CD always offers its artist and album, set in place.
+		fields.push({ label: 'Artist', value: md.artist || '-', textEdit: 'artist', raw: md.artist ?? '' });
+		fields.push({ label: 'Album', value: md.album || '-', textEdit: 'album', raw: md.album ?? '' });
+	} else {
+		if (md.artist) {
+			fields.push({ label: 'Artist', value: md.artist });
+		}
+		if (md.album) {
+			fields.push({ label: 'Album', value: md.album });
+		}
 	}
 	// Scanned-title count: only when the base "Tracks" cell (rip_progress) is absent.
 	if (!job.rip_progress && md.titleCount != null) {
@@ -155,19 +173,18 @@ function padToRow(fields: MetadataField[], width: number): MetadataField[] {
 }
 
 // JobView exposes only a small set of fields. Richer metadata
-// (video_type, label, devpath, multi_title, crc_id, imdb_id, season,
+// (video_type, label, devpath, crc_id, imdb_id, season,
 // tvdb_id, artist/album, output paths, stop_time, job_length, …) is not carried
 // by JobView, so those fields are dropped here rather than synthesized.
 export function buildMetadataFields(
 	job: JobView,
 	drives?: Record<string, DriveSummary> | null,
-	sessionNames?: Map<string, string>,
-	transcodeEnabled = true
+	sessionNames?: Map<string, string>
 ): MetadataField[] {
 	const tv = job.media_type === 'tv';
 	const fields = [
 		...baseFields(job, drives),
-		...stateFields(job, sessionNames, transcodeEnabled),
+		...stateFields(job, sessionNames),
 		...discPositionFields(job, tv),
 		...posterFields(job),
 		...metadataJsonFields(job, tv)

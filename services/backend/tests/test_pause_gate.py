@@ -13,8 +13,10 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from arm_backend.db import get_session
+from arm_backend.identify_flow import pause_refuses_new_jobs
 from arm_backend.jwt_utils import issue_access_token
-from arm_backend.metadata.base import MetadataResult
+from arm_backend.metadata.base import ProviderRecord, ProviderRef
+from tests._identify_app import FakeWork, install
 from arm_backend.routers import jobs as jobs_router
 from arm_backend.routers import ripper as ripper_router
 from arm_common import (
@@ -23,7 +25,6 @@ from arm_common import (
     DriveMediaStatus,
     DriveStatus,
     MediaType,
-    RetentionPolicy,
     Session,
 )
 
@@ -54,24 +55,14 @@ class _Hub:
         self.events.append({"topic": topic, "event_type": event_type, "payload": payload})
 
 
-class _Dispatcher:
-    last_attempts: list[dict[str, Any]] = []
-
-    def __init__(self, result: MetadataResult | None = None) -> None:
-        self.result = result
-
-    async def identify(self, _scan: Any, _cfg: Any, **_kw: Any) -> MetadataResult | None:
-        return self.result
-
-
-def _config(*, ripping_paused: bool = False) -> Config:
+def _config(*, ripping_paused: bool = False, hold_for_review: bool = False) -> Config:
     return Config(
         id=1,
         auto_transcode_on_idle=False,
         auto_rip_on_insert=True,
         block_on_miss=False,
         ripping_paused=ripping_paused,
-        default_retention_policy=RetentionPolicy.PRUNE_AFTER_SESSION,
+        hold_for_review=hold_for_review,
     )
 
 
@@ -103,13 +94,13 @@ def _scan_dict(disc_type: str = "dvd") -> dict[str, Any]:
 def _make_ripper_app(
     db: FakeSession,
     *,
-    dispatcher: _Dispatcher | None = None,
+    work: FakeWork | None = None,
     hub: _Hub | None = None,
 ) -> FastAPI:
     app = FastAPI()
     app.state.signing_key = secrets.token_bytes(32)
-    app.state.dispatcher = dispatcher or _Dispatcher()
     app.state.ws_hub = hub or _Hub()
+    install(app, work=work)
     app.include_router(ripper_router.router)
 
     async def _override() -> FakeSession:
@@ -175,8 +166,8 @@ def test_identify_not_paused_succeeds() -> None:
     db = FakeSession()
     db.rows["drives"] = [_drive_row()]
     db.rows["config"] = [_config(ripping_paused=False)]
-    result = MetadataResult(title="Dune", year=2021, kind="movie", payload={})
-    app = _make_ripper_app(db, dispatcher=_Dispatcher(result))
+    result = ProviderRecord(title="Dune", year=2021, kind="movie", ref=ProviderRef(raw={}))
+    app = _make_ripper_app(db, work=FakeWork(result))
     body = {"drive_id": "drv_x", "scan_result": _scan_dict()}
     with TestClient(app) as client:
         r = client.post("/api/ripper/identify", json=body, headers=_SERVICE_AUTH)
@@ -193,12 +184,30 @@ def test_manual_trigger_paused_returns_409() -> None:
     db = FakeSession()
     db.rows["drives"] = [_drive_row(media=DriveMediaStatus.LOADED)]
     db.rows["jobs"] = []
-    db.rows["config"] = [_config(ripping_paused=True)]
+    db.rows["config"] = [_config(ripping_paused=True, hold_for_review=False)]
     app, token = _make_jobs_app(db)
     with TestClient(app) as client:
         r = client.post("/api/jobs/manual", json={"drive_id": "drv_x"}, headers=_auth(token))
     assert r.status_code == 409
     assert "paused" in r.json()["detail"]
+
+
+# ---------------------------------------------------------------------------
+# Gate 2: manual_trigger — paused with Review first on -> 202 (identify then holds the disc)
+# ---------------------------------------------------------------------------
+
+
+def test_manual_trigger_paused_with_review_first_is_accepted() -> None:
+    db = FakeSession()
+    hub = _Hub()
+    db.rows["drives"] = [_drive_row(media=DriveMediaStatus.LOADED)]
+    db.rows["jobs"] = []
+    db.rows["config"] = [_config(ripping_paused=True, hold_for_review=True)]
+    app, token = _make_jobs_app(db, hub)
+    with TestClient(app) as client:
+        r = client.post("/api/jobs/manual", json={"drive_id": "drv_x"}, headers=_auth(token))
+    assert r.status_code == 202
+    assert any(e["event_type"] == "manual.trigger" for e in hub.events)
 
 
 # ---------------------------------------------------------------------------
@@ -231,3 +240,24 @@ def test_manual_trigger_not_paused_succeeds() -> None:
         )
     assert r.status_code == 202
     assert any(e["event_type"] == "manual.trigger" for e in hub.events)
+
+
+# ---------------------------------------------------------------------------
+# pause_refuses_new_jobs: the shared predicate, one test per branch
+# ---------------------------------------------------------------------------
+
+
+def test_pause_refuses_new_jobs_without_config() -> None:
+    assert pause_refuses_new_jobs(None) is False
+
+
+def test_pause_refuses_new_jobs_not_paused() -> None:
+    assert pause_refuses_new_jobs(_config(ripping_paused=False)) is False
+
+
+def test_pause_refuses_new_jobs_paused_with_review_first() -> None:
+    assert pause_refuses_new_jobs(_config(ripping_paused=True, hold_for_review=True)) is False
+
+
+def test_pause_refuses_new_jobs_paused_without_review_first() -> None:
+    assert pause_refuses_new_jobs(_config(ripping_paused=True, hold_for_review=False)) is True

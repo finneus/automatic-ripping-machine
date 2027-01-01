@@ -22,7 +22,6 @@ from arm_backend.ws import WSHub
 from arm_common import (
     ContainerFormat,
     Gpu,
-    GpuStatus,
     GpuVendor,
     MediaType,
     Session,
@@ -35,7 +34,13 @@ from arm_common import (
 )
 
 from tests._fakes import FakeSession
+from tests._staged_sources import staged_by_default
 from tests.test_transcode_dispatcher import _db_factory, _settings
+
+
+@pytest.fixture(autouse=True)
+def _staged_sources(monkeypatch: pytest.MonkeyPatch) -> None:
+    staged_by_default(monkeypatch)
 
 
 def _disp(db: FakeSession, **sett: Any) -> TranscodeDispatcher:
@@ -132,7 +137,7 @@ async def test_resolve_preset_none_paths() -> None:
 
 
 def _gpu(vendor: GpuVendor, device_path: str) -> Gpu:
-    return Gpu(id="gpu_1", vendor=vendor, device_path=device_path, encoder_kinds=["h264"], status=GpuStatus.AVAILABLE)
+    return Gpu(id="gpu_1", vendor=vendor, device_path=device_path, encoder_kinds=["h264"])
 
 
 def test_inject_gpu_kwargs_vaapi_qsv() -> None:
@@ -169,7 +174,18 @@ async def test_sweep_arm_inprogress_unlink_oserror(tmp_path: Path, monkeypatch: 
         real_unlink(self, *a, **k)
 
     monkeypatch.setattr(Path, "unlink", _bad_unlink)
-    deleted = await _disp(FakeSession()).sweeps.sweep_arm_inprogress(tmp_path)
+    db = FakeSession()
+    db.rows["transcode_tasks"] = [
+        TranscodeTask(
+            id="txt_x",
+            session_application_id="sap_x",
+            source_track_id="trk_x",
+            status=TranscodeTaskStatus.FAILED,
+            output_path="movie.mkv",
+        )
+    ]
+    deleted = await _disp(db).sweeps.sweep_arm_inprogress(tmp_path)
+    assert orphan.exists()
     assert deleted == 0  # unlink failed, swallowed
 
 

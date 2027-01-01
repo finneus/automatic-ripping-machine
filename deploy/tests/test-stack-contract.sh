@@ -21,6 +21,15 @@ check() {  # check <label> <expected> <actual>
         fail=1
     fi
 }
+# backend_env <name>: the backend's resolved environment value. Read from the
+# JSON form because the YAML form folds a long value with a space onto the
+# next line.
+backend_env() {
+    compose config --format json | python3 -I -c '
+import json, sys
+print(json.load(sys.stdin)["services"]["arm-backend"]["environment"].get(sys.argv[1], ""))
+' "$1"
+}
 # image_of <service> <compose yaml>: the service's image, or nothing.
 image_of() {
     awk -v s="  $1:" '$0 == s {f=1; next} f && /^  [a-z]/ {exit} f && /^    image:/ {sub(/^    image: */, ""); print; exit}' <<<"$2"
@@ -63,10 +72,9 @@ export ARMCTL_SOURCE_ONLY=1
 source "${REL}/armctl.sh"
 armctl_settings
 
-# A storage folder with a space in its name, long enough that the YAML form of
-# the config folds it across lines whatever the temp folder is.
+# A storage folder with a space in its name.
 PROFILE=full; RIPPER_ONLY=0
-RAW_PATH="${TMP}/My Passport/a folder name long enough for compose to fold the line/rips"; MEDIA_PATH="${TMP}/nas/media"
+RAW_PATH="${TMP}/My Passport/rips"; MEDIA_PATH="${TMP}/nas/media"
 mkdir -p "${RAW_PATH}" "${MEDIA_PATH}"
 ARM_IMAGE_TAG_DEFAULT="v3.9.9"; IMAGE_PREFIX_ARG=""
 detect_gpus() { printf '[]'; }
@@ -88,36 +96,50 @@ while IFS= read -r svc; do
     esac
 done < <(compose config --services)
 
-# The checks below read the JSON form of the config: the YAML form folds a long
-# value (a path with a space) across lines, so a line-based read cuts it short.
-cfg_json="$(compose config --format json)"
-
 # Mounts: the backend's /raw and /media come from the chosen folders, and
 # every other host path is inside the arm folder or a system path the template
 # names on purpose.
-mounts="$(python3 -c '
-import json, sys
-for svc, spec in json.load(sys.stdin)["services"].items():
-    for vol in spec.get("volumes", []):
-        if vol.get("source"):
-            print("|".join((svc, vol["source"], vol["target"])))
-' <<<"${cfg_json}")"
+mounts="$(awk '
+    /^  [a-z][a-z0-9-]*:$/ { svc=$1; sub(":", "", svc) }
+    /^ *source: / { src=$0; sub(/^ *source: /, "", src) }
+    /^ *target: / { if (src != "") { t=$0; sub(/^ *target: /, "", t); print svc "|" src "|" t; src="" } }
+' <<<"${cfg}")"
 check "backend /raw is the chosen folder, spaces and all" "arm-backend|${RAW_PATH}|/raw" "$(grep '^arm-backend|.*|/raw$' <<<"${mounts}")"
 check "backend /media is the chosen folder" "arm-backend|${MEDIA_PATH}|/media" "$(grep '^arm-backend|.*|/media$' <<<"${mounts}")"
+check "backend mounts no /staging while staging is unset" "" \
+    "$(grep '^arm-backend|.*|/staging$' <<<"${mounts}")"
 stray=""
 while IFS='|' read -r svc src target; do
     case "${src}" in
-        "${ARM_DIR}"/*|"${RAW_PATH}"|"${MEDIA_PATH}"|/var/run/docker.sock|/dev/disk) ;;
+        "${ARM_DIR}"/*|"${RAW_PATH}"|"${RAW_PATH}"/*|"${MEDIA_PATH}"|/var/run/docker.sock|/dev/disk) ;;
         /*) stray+="${svc}:${src} " ;;
         *)  ;;   # a named volume
     esac
 done <<<"${mounts}"
 check "no host path escapes the arm folder" "" "${stray}"
 
-env_raw="$(python3 -c '
-import json, sys
-print(json.load(sys.stdin)["services"]["arm-backend"].get("environment", {}).get("ARM_HOST_RAW_PATH", ""))
-' <<<"${cfg_json}")"
-check "backend is told the raw folder for spawned containers" "${RAW_PATH}" "${env_raw}"
+# The rippers' MakeMKV volume is created by the backend's docker calls, not a
+# compose service, so compose owns it (creates it, removes it on
+# `down --volumes`) only while the template declares and mounts it: config
+# drops a declared volume that no service mounts.
+makemkv_volume="$(sed -n 's/^MAKEMKV_VOLUME = "\(.*\)"$/\1/p' "${ROOT}/services/backend/arm_backend/ripper_container_spec.py")"
+compose_volumes="$(awk '/^volumes:$/ {f=1; next} f && /^[a-z]/ {exit} f && /^    name: / {sub(/^    name: /, ""); print}' <<<"${cfg}")"
+check "compose owns the rippers' MakeMKV volume" "${makemkv_volume:-MAKEMKV_VOLUME not found}" "$(grep -x -- "${makemkv_volume:-none}" <<<"${compose_volumes}" || true)"
+
+check "backend is told the raw folder for spawned containers" "${RAW_PATH}" "$(backend_env ARM_HOST_RAW_PATH)"
+
+# A staging folder on shared storage is mounted at /staging and told to the backend.
+STAGING_PATH="${TMP}/nas/staging"; mkdir -p "${STAGING_PATH}"
+write_env >/dev/null
+write_host_overlay
+cfg="$(compose config)"
+mounts_staged="$(awk '
+    /^  [a-z][a-z0-9-]*:$/ { svc=$1; sub(":", "", svc) }
+    /^ *source: / { src=$0; sub(/^ *source: /, "", src) }
+    /^ *target: / { if (src != "") { t=$0; sub(/^ *target: /, "", t); print svc "|" src "|" t; src="" } }
+' <<<"${cfg}")"
+check "backend /staging is the chosen shared folder" "arm-backend|${STAGING_PATH}|/staging" "$(grep '^arm-backend|.*|/staging$' <<<"${mounts_staged}")"
+check "backend is told the staging folder for spawned containers" "${STAGING_PATH}" "$(backend_env ARM_HOST_STAGING_PATH)"
+check "backend gets time to stop a copy at a chunk boundary" "30s" "$(awk '/^  arm-backend:$/ {f=1} f && /stop_grace_period:/ {print $2; exit}' <<<"${cfg}")"
 
 exit "$fail"

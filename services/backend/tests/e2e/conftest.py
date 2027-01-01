@@ -101,7 +101,7 @@ def e2e_app(_sqlite_url: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -
     import arm_backend.release_check as release_check
     import arm_backend.routers.auth as auth_router_mod
     import arm_backend.seeders as seeders_mod
-    import arm_backend.thediscdb_schedule as thediscdb_schedule
+    import arm_backend.metadata.providers.thediscdb.schedule as thediscdb_schedule
 
     saved_types = _retype_pg_columns_to_json()
 
@@ -125,6 +125,7 @@ def e2e_app(_sqlite_url: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -
     monkeypatch.setattr(db_mod, "engine", test_engine)
     monkeypatch.setattr(db_mod, "SessionLocal", test_sessionmaker)
     monkeypatch.setattr(main_mod, "SessionLocal", test_sessionmaker)
+    monkeypatch.setattr(main_mod, "StagerSessionLocal", test_sessionmaker)
     monkeypatch.setattr(gpu_inventory, "SessionLocal", test_sessionmaker)
     monkeypatch.setattr(thediscdb_schedule, "SessionLocal", test_sessionmaker)
 

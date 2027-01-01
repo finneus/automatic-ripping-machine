@@ -5,13 +5,13 @@
 	import { DriveCardActions } from '$lib/stores/drive-card-actions.svelte';
 	import { defaultSessionChoices, manualRipSessionChoices } from '$lib/sessions/sessions';
 	import {
+		cancelScanLabel,
 		hasLiveJob,
 		isDriveDetached,
-		isManualMode,
 		prescanOverrideCount,
 		startRipBlockedReason
 	} from '$lib/drives/drives';
-	import type { PrescanKey } from '$lib/drives/settings';
+	import type { GlobalRipSettings, PrescanKey } from '$lib/drives/settings';
 	import DriveSettingsPanel from './DriveSettingsPanel.svelte';
 	import DriveCardHeader from './DriveCardHeader.svelte';
 	import Glyph from '../../shared/Glyph.svelte';
@@ -34,15 +34,17 @@
 		globalDefaults: Partial<Record<PrescanKey, number>>;
 		/** The global auto-rip default a drive with no mode of its own follows. */
 		globalAutoRip: boolean;
+		/** The global rip settings a drive with no override of its own follows. */
+		globalRip: GlobalRipSettings;
 	}
 
 	// DriveCard applies the defaults, so every prop but onupdate is required here.
-	let { drive, onupdate, globalDefaults, sessions, transcodePresets, globalAutoRip }: Props = $props();
+	let { drive, onupdate, globalDefaults, sessions, transcodePresets, globalAutoRip, globalRip }: Props = $props();
 
 	const isDetached = $derived(isDriveDetached(drive));
 	const startRipBlocked = $derived(startRipBlockedReason(drive));
+	const cancelLabel = $derived(cancelScanLabel(drive));
 	const prescanOverrides = $derived(prescanOverrideCount(drive));
-	const manualMode = $derived(isManualMode(drive, globalAutoRip));
 
 	const pickerSessions = $derived(manualRipSessionChoices(sessions, transcodePresets, $transcoderEnabled));
 	const defaultPickerSessions = $derived(
@@ -125,7 +127,7 @@
 			aria-label="Rip mode"
 			title="Rip on insert (Auto), wait for Start (Manual), or follow the global default"
 			disabled={actions.togglingMode}
-			data-manual={manualMode}
+			data-manual={drive.drive_mode === 'manual' || (drive.drive_mode == null && !globalAutoRip)}
 			value={drive.drive_mode ?? ''}
 			onchange={(e) => actions.setMode(drive.id, (e.currentTarget as HTMLSelectElement).value)}
 		>
@@ -157,6 +159,20 @@
 			{actions.triggering ? 'Starting...' : 'Start rip'}
 		</button>
 
+		{#if cancelLabel}
+			<button
+				type="button"
+				data-testid="drive-cancel-scan"
+				onclick={() => actions.cancelScan(drive.id)}
+				disabled={actions.cancellingScan}
+				aria-label={cancelLabel}
+				title="Stop the scan of the loaded disc"
+				class="btn btn-sm drive-card-cancel-scan-btn"
+			>
+				{actions.cancellingScan ? 'Cancelling...' : cancelLabel}
+			</button>
+		{/if}
+
 		<div class="drive-card-action-divider"></div>
 
 		<button
@@ -182,14 +198,12 @@
 		>
 	</div>
 
-	{#if manualMode}
-		<p class="mt-1 drive-card-mode-hint" data-testid="drive-manual-hint">
-			Manual: a disc inserted here waits until you press Start rip.
-		</p>
-	{/if}
-
 	{#if actions.manualError}
 		<p class="field-error mt-1 drive-card-error" data-testid="drive-manual-error">{actions.manualError}</p>
+	{/if}
+
+	{#if actions.cancelScanError}
+		<p class="field-error mt-1 drive-card-error" data-testid="drive-cancel-scan-error">{actions.cancelScanError}</p>
 	{/if}
 
 	{#if actions.unenrollError}
@@ -207,7 +221,14 @@
 	{/if}
 
 	<!-- Drive settings slide-over -->
-	<DriveSettingsPanel {drive} bind:open={showSettings} sessions={defaultPickerSessions} {globalDefaults} {onupdate} />
+	<DriveSettingsPanel
+		{drive}
+		bind:open={showSettings}
+		sessions={defaultPickerSessions}
+		{globalDefaults}
+		{globalRip}
+		{onupdate}
+	/>
 </div>
 
 <ConfirmDialog
@@ -342,6 +363,7 @@
 		background: var(--color-primary-tint-3);
 		color: var(--color-primary-text);
 	}
+	.drive-card-cancel-scan-btn,
 	.drive-card-unenroll-btn {
 		min-height: auto;
 		padding: 0.375rem 0.5rem;
@@ -349,10 +371,6 @@
 
 	.drive-card-error {
 		font-size: 0.6875rem;
-	}
-	.drive-card-mode-hint {
-		font-size: 0.6875rem;
-		color: var(--color-text-muted);
 	}
 	.drive-card-current-rip {
 		border-top: 1px solid var(--color-border);

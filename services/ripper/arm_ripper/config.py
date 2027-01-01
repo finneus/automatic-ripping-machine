@@ -1,5 +1,7 @@
 import socket
 
+from arm_common.schemas.drives import DEFAULT_PROBE_TIMEOUT_SECONDS
+from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -35,9 +37,6 @@ class Settings(BaseSettings):
     # rip use; this stands in only when the backend's config can't be read
     # or an older backend sends none.
     ARM_MIN_LENGTH_SECONDS: int = 120
-    # Compute each ripped title's sha256 (stored on the track; nothing reads it today). Off skips the re-read that
-    # a lone title otherwise waits for before the eject.
-    ARM_HASH_TITLES: bool = True
     # Source mode. When ARM_SOURCE_PATH is set, the ripper skips its poll
     # loop, treats the path as the bound device everywhere (registering it
     # as such with the backend), and runs the scan → identify → rip
@@ -52,6 +51,10 @@ class Settings(BaseSettings):
     ARM_SOURCE_SESSION_ID: str | None = None
     # How often the ripper re-probes makemkv key validity (daily default).
     MAKEMKV_KEYCHECK_INTERVAL_SECONDS: int = 86400
+    # The most time reading a disc may take before it is given up: the pre-job scan with its rescans and the
+    # 7-Zip and fingerprint reads. The backend's ARM_RIPPER_PROBE_TIMEOUT_SECONDS sets it for every ripper it
+    # creates.
+    ARM_PROBE_TIMEOUT_SECONDS: float = Field(default=float(DEFAULT_PROBE_TIMEOUT_SECONDS), gt=0)
     # Consecutive NOT_READY polls before re-arming insert detection.
     # Flaky USB-BD vs cheap optical need different swap-detection windows.
     ARM_NOT_READY_REARM_POLLS: int = 3

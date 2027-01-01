@@ -73,7 +73,7 @@ uv run pytest                  # all backend / ripper / transcode suites — zer
 uv run pytest -n auto          # the same suites in parallel (pytest-xdist), as CI runs them
 ```
 
-Shell suites (zero-infra): `bash devtools/test-setup-dev.sh`, `bash devtools/test-install-walkthrough.sh`, and `bash deploy/tests/test-{armctl,bootstrap,bundle,stack-contract}.sh`.
+Shell suites (zero-infra): `bash devtools/test-setup-dev.sh`, `bash devtools/test-install-walkthrough.sh`, and `bash deploy/tests/test-{armctl,bootstrap,bundle,stack-contract}.sh`. `bash services/ui-neu/test-nginx.sh` needs docker: it runs the UI's nginx config in the image the Dockerfile builds from.
 
 The suite needs no Docker, Postgres, drives, or network (in-memory fake session + file-backed SQLite). See [docs/developers/architecture/09-testing.md](docs/developers/architecture/09-testing.md) for the two-tier design (fast fake-session unit tests + the real-DB e2e harness under `tests/e2e/`) and the Backend's 100%-statement-coverage policy. Heavier end-to-end drills live in `devtools/`: `bash devtools/iso-smoke.sh` (full scan → rip → transcode against an ISO fixture, no disc) and `bash devtools/crash-drill.sh` (backend crash recovery).
 
@@ -153,7 +153,7 @@ Under `services/ui-neu/frontend/src/lib`; `npm run lint` enforces module and com
 
 - **OpenAPI drift gates CI.** Touching Backend routers or `arm_common` schemas without regenerating the snapshot + TS types fails the `openapi-drift` job — see [Wire contract](#wire-contract-openapi).
 - **No Postgres native enums.** Store enums as VARCHAR and validate in the app layer; never `CREATE TYPE`.
-- **Ripper: one `makemkvcon` per disc, never per title.** A single `makemkvcon mkv … all` invocation rips every title; per-title invocations trigger USB-BD drive autosuspend / SCSI NOT_READY failures between titles.
+- **Ripper: one `makemkvcon` per disc by default; per title only when the rip method says so.** The default (`rip_method` `mkv_all`) runs a single `makemkvcon mkv … all` over every title, which keeps the drive busy with no gap for USB-BD autosuspend or SCSI NOT_READY between titles. `per_title` (one `mkv … <title>` per ticked title) and `auto` (per title when Start leaves an eligible title unticked) are opt-in, per drive or as the global default, for drives that stay ready between runs. A per-title run must pass the scan's `--minlength` so the title numbers match the scan, and each title waits on `drive_ready` (status ioctl plus a 2 KiB read) first. Do not add per-title invocations or in-process drive polling to the `mkv_all` path.
 - **Tests stay zero-infra.** Tier-1 tests fake only the I/O boundary (DB session, docker socket, outbound HTTP, WS hub, clock). Don't pull a real service into the fast suite — un-run tests rot.
 - **uv workspace discipline.** Add Python deps to the right member's `pyproject.toml`; `arm_common` is consumed as a workspace package, not vendored.
 - **Production runs the dev compose template unchanged.** `docker-compose.yml.example` is shipped as is and layered with `deploy/docker-compose.release.yml`. Never add production-only branches to the template; a new service built from source needs one image line in the release overlay (`deploy/tests/test-stack-contract.sh` fails until it has one).

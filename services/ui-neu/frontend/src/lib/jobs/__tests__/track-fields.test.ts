@@ -1,31 +1,6 @@
 import { describe, it, expect } from 'vitest';
-import {
-	handSetTrackCount,
-	isSeriesTrackList,
-	isUnrippedExclusion,
-	trackKindLabel,
-	trackSizeLabel
-} from '../track-fields';
+import { handSetTrackCount, trackSizeBytes, trackSizeLabel } from '../track-fields';
 import { createTrack } from '../../__fixtures__/job';
-
-describe('trackKindLabel', () => {
-	it.each([
-		['video_title', 'Video'],
-		['audio_track', 'Audio'],
-		['data_dump', 'Data'],
-		['disc_backup', 'Disc backup']
-	])('maps %s -> %s', (kind, label) => {
-		expect(trackKindLabel(kind)).toBe(label);
-	});
-
-	it.each([null, undefined, ''])('returns a dash for %j', (kind) => {
-		expect(trackKindLabel(kind)).toBe('-');
-	});
-
-	it('passes through an unknown kind unchanged', () => {
-		expect(trackKindLabel('weird_kind')).toBe('weird_kind');
-	});
-});
 
 describe('trackSizeLabel', () => {
 	it('formats actual size_bytes when present', () => {
@@ -41,32 +16,6 @@ describe('trackSizeLabel', () => {
 	it('returns a dash when neither is present', () => {
 		const t = createTrack({ size_bytes: null, expected_size_bytes: null });
 		expect(trackSizeLabel(t)).toBe('-');
-	});
-});
-
-describe('isSeriesTrackList', () => {
-	it('is false for no tracks', () => {
-		expect(isSeriesTrackList([], 'tv')).toBe(false);
-	});
-
-	it('is true when a track has the episode role', () => {
-		expect(isSeriesTrackList([createTrack({ role: 'episode' })], 'movie')).toBe(true);
-	});
-
-	it('is true when a track has an episode number', () => {
-		expect(isSeriesTrackList([createTrack({ role: 'main', episode_number: 3 })], 'movie')).toBe(true);
-	});
-
-	it('is true for a track with no role on a TV job', () => {
-		expect(isSeriesTrackList([createTrack({ role: null })], 'tv')).toBe(true);
-	});
-
-	it('is false for a track with no role on a movie job', () => {
-		expect(isSeriesTrackList([createTrack({ role: null })], 'movie')).toBe(false);
-	});
-
-	it('is false when every track has a non-episode role', () => {
-		expect(isSeriesTrackList([createTrack({ role: 'main' }), createTrack({ role: 'extra' })], 'tv')).toBe(false);
 	});
 });
 
@@ -96,16 +45,10 @@ describe('handSetTrackCount', () => {
 	});
 });
 
-describe('isUnrippedExclusion', () => {
-	it('is true for an excluded track still queued after the rip', () => {
-		expect(isUnrippedExclusion({ excluded: true, status: 'queued' }, 'ripped')).toBe(true);
-	});
-
-	it.each([
-		['a kept track', { excluded: false, status: 'queued' }, 'ripped'],
-		['an excluded track the rip read', { excluded: true, status: 'done' }, 'ripped'],
-		['an excluded track before the rip', { excluded: true, status: 'queued' }, 'ripping']
-	] as const)('is false for %s', (_name, track, jobStatus) => {
-		expect(isUnrippedExclusion(track, jobStatus)).toBe(false);
+describe('trackSizeBytes', () => {
+	it('prefers the ripped size, falls back to the estimate, and is null with neither', () => {
+		expect(trackSizeBytes({ size_bytes: 5, expected_size_bytes: 9 })).toEqual({ bytes: 5, estimated: false });
+		expect(trackSizeBytes({ size_bytes: null, expected_size_bytes: 9 })).toEqual({ bytes: 9, estimated: true });
+		expect(trackSizeBytes({ size_bytes: null, expected_size_bytes: null })).toBeNull();
 	});
 });

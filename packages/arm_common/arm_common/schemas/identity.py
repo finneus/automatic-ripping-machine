@@ -10,9 +10,10 @@ with `exclude_unset=True` so presence survives storage.
 from datetime import datetime
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-from arm_common.enums import TrackRole
+from arm_common.enums import MediaType, TrackRole
+from arm_common.schemas.external_ids import ExternalIds
 
 ClaimStatus = Literal["ok", "miss", "skipped", "error"]
 
@@ -27,14 +28,6 @@ TRACK_CLAIM_FIELDS: dict[str, str] = {
     "episode_name": "episode_name",
     "filename": "custom_filename",
     "selected": "excluded",
-}
-
-# claim field -> Job attribute. JobClaim.title is a search hint only and is
-# deliberately NOT applied (job.title belongs to identify / resolve).
-JOB_CLAIM_FIELDS: dict[str, str] = {
-    "season": "season",
-    "disc_number": "disc_number",
-    "disc_total": "disc_total",
 }
 
 
@@ -52,6 +45,13 @@ class TrackClaim(BaseModel):
     selected: bool | None = None
     confidence: float | None = None
 
+    @field_validator("role", mode="before")
+    @classmethod
+    def _other_is_extra(cls, role: object) -> object:
+        """`other` was folded into `extra` when the roles were widened (migration 0073 moved the track rows); a
+        claim stored before then still reads."""
+        return TrackRole.EXTRA if role == "other" else role
+
 
 class JobClaim(BaseModel):
     model_config = ConfigDict(extra="forbid")
@@ -60,6 +60,13 @@ class JobClaim(BaseModel):
     disc_number: int | None = None
     disc_total: int | None = None
     title: str | None = None
+    year: int | None = None
+    end_year: int | None = None
+    media_type: MediaType | None = None
+    external_ids: ExternalIds | None = None
+    # Id keys this claim states empty (the operator cleared them): no lower claim's id for them is settled.
+    cleared_ids: list[str] | None = None
+    poster_url: str | None = None
 
 
 class SourceClaims(BaseModel):
@@ -67,9 +74,14 @@ class SourceClaims(BaseModel):
 
     run_at: datetime | None = None
     status: ClaimStatus = "ok"
-    # True: stored for the operator to accept, never applied by the resolver.
+    # True: a held result. The resolver still applies it, ranked after a clean claim of the same tier; a held work
+    # claim marks the work as held and a held placement marks the episodes unsure.
     suggestion: bool = False
     detail: str | None = None
+    # How far the source's best candidate led the runner-up, and whether it
+    # ran before the rip (`scan`) or on the ripped files (`post_rip`).
+    margin: float | None = None
+    round: Literal["scan", "post_rip"] | None = None
     inputs: dict[str, Any] = Field(default_factory=dict)
     job: JobClaim = Field(default_factory=JobClaim)
     tracks: dict[str, TrackClaim] = Field(default_factory=dict)

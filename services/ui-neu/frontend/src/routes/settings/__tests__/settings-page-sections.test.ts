@@ -36,6 +36,7 @@ function drive(over: Partial<DriveView> = {}): DriveView {
 		drive_mode: null,
 		uhd_capable: null,
 		prescan_timeout: null,
+		scan_idle_timeout_seconds: null,
 		created_at: null,
 		updated_at: null,
 		lifecycle: 'enrolled',
@@ -79,7 +80,7 @@ const mockSchema = {
 		},
 		{
 			name: 'Keys',
-			fields: [field('tmdb_api_key', 'Keys', { tier: 'secret', label: 'TMDb API key' })]
+			fields: [field('provider_settings.tmdb.api_key', 'Keys', { tier: 'secret', label: 'TMDb API key' })]
 		},
 		{
 			name: 'Ripping',
@@ -115,9 +116,9 @@ const mockSchema = {
 
 const mockConfig = {
 	search_provider_movie: 'omdb',
-	tmdb_api_key: '<hidden>',
+	provider_settings: { tmdb: { api_key: '<hidden>' } },
 	auto_rip_on_insert: true,
-	default_scan_timeout_seconds: 300,
+	default_scan_timeout_seconds: 1200,
 	transcode_enabled: true,
 	auto_transcode_on_idle: false,
 	notifications_enabled: false
@@ -475,7 +476,7 @@ describe('Settings page sections', () => {
 
 		it('an external hash with a field part sets the pending field and lands on its tab', async () => {
 			await renderReady();
-			window.location.hash = '#Keys/tmdb_api_key';
+			window.location.hash = '#Keys/provider_settings.tmdb.api_key';
 			await waitFor(() => expect(screen.getByLabelText(/^tmdb api key$/i)).toHaveFocus());
 			expect(tab('API Keys')).toHaveAttribute('aria-selected', 'true');
 		});
@@ -520,12 +521,12 @@ describe('Settings page sections', () => {
 	describe('deep link #<tab>/<field>', () => {
 		it('moves to the tab of the field own group, scrolls, focuses and highlights it, then drops the highlight after 1.6s', async () => {
 			vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
-			window.location.hash = '#Identification/tmdb_api_key';
+			window.location.hash = '#Identification/provider_settings.tmdb.api_key';
 			renderComponent(SettingsPage);
 			await waitFor(() => expect(screen.getByLabelText(/^tmdb api key$/i)).toHaveFocus());
 			expect(tab('API Keys')).toHaveAttribute('aria-selected', 'true');
 			expect(Element.prototype.scrollIntoView).toHaveBeenCalledWith({ block: 'center' });
-			const el = screen.getByTestId('setting-tmdb_api_key');
+			const el = screen.getByTestId('setting-provider_settings.tmdb.api_key');
 			expect(el).toHaveClass('settings-field-highlight');
 			await vi.advanceTimersByTimeAsync(1599);
 			expect(el).toHaveClass('settings-field-highlight');
@@ -542,7 +543,7 @@ describe('Settings page sections', () => {
 		});
 
 		it('decodes a URL-encoded field key', async () => {
-			window.location.hash = '#Keys/tmdb%5Fapi%5Fkey';
+			window.location.hash = '#Keys/provider%5Fsettings.tmdb.api%5Fkey';
 			renderComponent(SettingsPage);
 			await waitFor(() => expect(screen.getByLabelText(/^tmdb api key$/i)).toHaveFocus());
 		});
@@ -955,7 +956,7 @@ describe('Settings page sections', () => {
 			await openTab('Drives');
 			await screen.findByText('Main Drive');
 			await fireEvent.click(screen.getByTitle('Drive settings'));
-			expect(screen.getByLabelText(/Pre-scan Timeout/)).toHaveAttribute('placeholder', '600');
+			expect(screen.getByLabelText(/Scan time limit/)).toHaveAttribute('placeholder', '600');
 			expect(screen.getByRole('combobox', { name: 'Rip mode' })).toHaveTextContent('Default (Auto)');
 		});
 
@@ -965,7 +966,7 @@ describe('Settings page sections', () => {
 			await openTab('Drives');
 			await screen.findByText('Main Drive');
 			await fireEvent.click(screen.getByTitle('Drive settings'));
-			expect(screen.getByLabelText(/Pre-scan Timeout/)).toHaveAttribute('placeholder', '300');
+			expect(screen.getByLabelText(/Scan time limit/)).toHaveAttribute('placeholder', '1200');
 			expect(screen.getByRole('combobox', { name: 'Rip mode' })).toHaveTextContent('Default (Manual)');
 		});
 

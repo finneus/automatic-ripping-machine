@@ -12,7 +12,7 @@
 </script>
 
 <!-- Orphan folders modal -->
-{#if features.orphanFolders && orphans.isOpen}
+{#if features.maintenance && orphans.isOpen}
 	<div class="modal">
 		<button
 			type="button"

@@ -21,7 +21,7 @@ import pytest
 from arm_backend.db import get_session
 from arm_backend.jwt_utils import issue_access_token
 from arm_backend.routers import config as config_router
-from arm_common import Config, RetentionPolicy, User
+from arm_common import Config, User
 from arm_common.secrets import HIDDEN_SECRET
 
 from tests._fakes import FakeSession
@@ -36,13 +36,9 @@ def _seed(db: FakeSession, *, enabled: bool = False, urls: list[str] | None = No
     db.rows["config"] = [
         Config(
             id=1,
-            tmdb_api_key=None,
-            omdb_api_key=None,
-            musicbrainz_user_agent=None,
             auto_transcode_on_idle=False,
             auto_rip_on_insert=True,
             block_on_miss=True,
-            default_retention_policy=RetentionPolicy.PRUNE_AFTER_SESSION,
             notification_apprise_urls=urls or [],
             notifications_enabled=enabled,
         )

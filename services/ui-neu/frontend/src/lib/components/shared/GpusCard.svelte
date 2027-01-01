@@ -1,4 +1,4 @@
-<!-- Settings > GPUs: the DB-authoritative transcode GPU inventory.
+<!-- Settings > Transcoding > Transcode GPUs: the DB-authoritative transcode GPU inventory.
      Rows are seeded from the host probe (ARM_GPUS) only while the table is
      empty; after that this card is how operators manage devices. Disable
      keeps a device listed but the dispatcher never claims it; delete needs
@@ -16,6 +16,7 @@
 	import Toggle from '$lib/components/shared/Toggle.svelte';
 	import ConfirmDialog from '$lib/components/shared/ConfirmDialog.svelte';
 	import Glyph from '$lib/components/shared/Glyph.svelte';
+	import { probeFailures } from '$lib/gpus/encoder-kinds';
 	import GpuEncoderChips from './GpuEncoderChips.svelte';
 	import GpuInventoryRow from '$lib/components/shared/GpuInventoryRow.svelte';
 	import StatusStrip from '$lib/components/shared/StatusStrip.svelte';
@@ -25,25 +26,24 @@
 	// Shared by Settings > Transcoding and the setup walkthrough's Transcoding
 	// step. A probe is a real test encode run in a container (10-60 s); its
 	// result arrives as a `gpu.probed` event, so each device shows its own
-	// in-progress state until that event (or a 2-minute timeout).
+	// in-progress state until that event (or a 4-minute timeout). Each card's
+	// limit is edited in the GPU lane (GpuLane), which shares this list
+	// through `bind:gpus` and `bind:loaded`.
 	let {
 		location = null,
-		ongpus
+		gpus = $bindable([]),
+		loaded = $bindable(false)
 	}: {
 		location?: { label: string } | null;
-		/** The loaded GPU list, again after every change to it. */
-		ongpus?: (gpus: GpuView[]) => void;
+		/** The GPU list, bindable so the GPU lane edits the same rows. */
+		gpus?: GpuView[];
+		/** Whether the list has loaded (or failed to), bindable for the GPU lane. */
+		loaded?: boolean;
 	} = $props();
 
-	let gpus = $state<GpuView[]>([]);
-	let loaded = $state(false);
 	let error = $state<string | null>(null);
 	const pending = new PendingKeys();
 	let probingAll = $state(false);
-
-	$effect(() => {
-		if (loaded) ongpus?.(gpus);
-	});
 	let confirmTarget = $state<GpuView | null>(null);
 	const probes = new ProbeTimers();
 
@@ -86,7 +86,7 @@
 	async function toggle(g: GpuView, next: boolean) {
 		await pending.run(g.id, async () => {
 			try {
-				const updated = await updateGpu(g.id, next);
+				const updated = await updateGpu(g.id, { enabled: next });
 				gpus = gpus.map((x) => (x.id === g.id ? updated : x));
 				error = null;
 				encodersStore.refresh();
@@ -99,6 +99,7 @@
 	async function removeConfirmed() {
 		const g = confirmTarget;
 		confirmTarget = null;
+		/* v8 ignore next -- cannot run: the delete dialog renders only while confirmTarget is set, and its confirm button is the only caller; the guard narrows the nullable type */
 		if (!g) return;
 		await pending.run(g.id, async () => {
 			try {
@@ -134,9 +135,9 @@
 	});
 </script>
 
-<section class="panel gpus-card" data-testid="gpus-card">
+<section class="panel gpus-card" id="setting-gpus" data-testid="gpus-card">
 	<div class="gpus-card-head">
-		<h3 class="eyebrow">Transcode GPUs</h3>
+		<h3 class="section-title">Transcode GPUs</h3>
 		{#if $isAdmin && gpus.length > 0}
 			<button type="button" class="btn btn-sm" disabled={probingAll} onclick={reprobeAll}>
 				<Glyph name="refresh" class="h-3.5 w-3.5" /> Test encoders
@@ -197,17 +198,25 @@
 					{#if probes.isProbing(g.id)}
 						<StatusStrip tone="busy" title="Testing encoders..." detail="Takes 10 to 60 seconds" progress />
 					{:else if probes.timedOut(g.id)}
-						<StatusStrip tone="danger" title="Couldn't test" detail="No result after 2 minutes. Try Re-probe." />
+						<StatusStrip tone="danger" title="Couldn't test" detail="No result after 4 minutes. Try Re-probe." />
 					{/if}
 					{#if g.probe_error}
 						<p class="mono field-error" data-testid="gpu-probe-error-{g.id}">{g.probe_error}</p>
 					{/if}
+					{#each probeFailures(g.probe_encoder_errors ?? {}) as failure (failure.id)}
+						<p
+							class="mono {failure.isFault ? 'field-error' : 'gpus-card-note'}"
+							data-testid="gpu-probe-failure-{g.id}-{failure.id}"
+						>
+							{failure.label}: {failure.reason}
+						</p>
+					{/each}
 				</div>
 			{/each}
 		</div>
-		<p class="gpus-card-note">
-			Rows come from device discovery; each device's encoders are verified by a per-device probe. Use Re-probe to
-			re-verify a device without restarting the backend.
+		<p class="gpus-card-note" data-testid="gpus-card-footnote">
+			Rows come from device discovery, and each card's encoders are verified by a per-card probe. Re-probe verifies one
+			card without restarting the backend. How many encodes each card runs at once is set under Transcode concurrency.
 		</p>
 	{/if}
 </section>

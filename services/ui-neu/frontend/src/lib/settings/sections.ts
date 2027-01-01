@@ -1,6 +1,11 @@
 import type { ConfigFieldMeta, SettingsGroup } from '$lib/types/api.gen';
 import type { SettingsData } from '$lib/api/settings';
 import { HIDDEN_SECRET } from '$lib/api/config';
+import { discKindsOf, foldProviderValues, parseProviderFieldKey } from '$lib/settings/provider-settings';
+import { providerLabel } from '$lib/settings/provider-labels';
+
+/** The bespoke layouts a section can take in place of its field list. */
+export type SectionLayout = 'identity' | 'gpus' | 'concurrency';
 
 /** Presentation-only grouping for the schema-driven settings tabs, so they
  *  read like the Sessions / Appearance tabs: a tab description, then one
@@ -11,6 +16,9 @@ interface SettingsSection {
 	title: string;
 	blurb?: string;
 	keys: string[];
+	/** Further fields the section claims, after `keys`, in the group's order (fields whose keys are not fixed:
+	 *  the providers' own settings). */
+	claims?: (field: ConfigFieldMeta) => boolean;
 	/** Groups of keys rendered side by side on desktop (each group's own
 	 *  keys stack vertically); the whole grid collapses to one column on a
 	 *  narrow panel. Keys named here are not repeated in `fields`. */
@@ -18,10 +26,13 @@ interface SettingsSection {
 	/** Keys rendered last, under a muted "Advanced" divider. Not repeated
 	 *  in `fields`. */
 	advanced?: string[];
-	/** A named component that renders the whole section from the group's
+	/** A named layout that renders the whole section from the group's
 	 *  fields (its keys are claimed here, so none fall through to the
-	 *  trailing card). The section keeps no columns, fields or advanced. */
-	custom?: 'identity';
+	 *  trailing card). The section keeps no columns, fields or advanced.
+	 *  `identity` is the form's own Identity card; `gpus` and `concurrency`
+	 *  are drawn by the form's owner through its `customSection` snippet.
+	 *  A custom section with no keys draws no config field and always stays. */
+	custom?: SectionLayout;
 	/** One help line rendered under the section's fields. */
 	note?: string;
 	/** Hide each field's own help text in this section (the `note` covers it). */
@@ -29,6 +40,15 @@ interface SettingsSection {
 	/** Keys this section owns but does not render (a setting with a single
 	 *  option, kept at its default until a second option exists). */
 	hidden?: string[];
+	/** A read-only config flag the section's fields depend on: while the
+	 *  form's config has it false, the fields render disabled and `offNote`
+	 *  says why (and how to turn it on). */
+	onlyWhen?: SectionCondition;
+}
+
+export interface SectionCondition {
+	flag: string;
+	offNote: string;
 }
 
 /** The section shape `sectionFields()` hands the form: keys already split
@@ -36,9 +56,10 @@ interface SettingsSection {
 export interface SectionFieldGroups {
 	title: string;
 	blurb?: string;
-	custom?: 'identity';
+	custom?: SectionLayout;
 	note?: string;
 	hideFieldHelp?: boolean;
+	onlyWhen?: SectionCondition;
 	columns: ConfigFieldMeta[][];
 	fields: ConfigFieldMeta[];
 	advanced: ConfigFieldMeta[];
@@ -66,17 +87,20 @@ const SECTIONS: Record<string, SettingsSection[]> = {
 			title: 'Identity',
 			blurb: 'How ARM works out what a disc is before it rips, and when it trusts the answer.',
 			keys: [
-				'thediscdb_enabled',
-				'crc64service_enabled',
 				'movie_sources',
 				'episode_sources',
 				'music_sources',
 				'episode_match_tolerance_seconds',
 				'movie_auto_apply',
 				'episode_auto_apply',
+				'tv_auto_apply',
+				'movie_auto_pick_best',
+				'tv_auto_pick_best',
 				'music_auto_apply',
 				'disc_hint_sources'
 			],
+			// The disc databases' switches (step 2).
+			claims: (f) => discKindsOf(f.key) !== undefined,
 			custom: 'identity'
 		}
 	],
@@ -86,13 +110,10 @@ const SECTIONS: Record<string, SettingsSection[]> = {
 			title: 'API keys',
 			blurb:
 				'Stored on the server. A key that is already set shows as hidden; leave it blank to keep it. Environment variables seed a key once at first boot; after that only what is saved here is used.',
-			keys: ['tmdb_api_key', 'omdb_api_key', 'tvdb_api_key']
-		},
-		{
-			title: 'TheDiscDB',
-			blurb: 'The local snapshot ARM matches discs against.',
-			keys: ['thediscdb_refresh_days']
+			keys: [],
+			claims: (f) => f.tier === 'secret' && parseProviderFieldKey(f.key) !== null
 		}
+		// Each provider's other settings follow, one section per provider (`providerSections`).
 	],
 	Ripping: [
 		{
@@ -101,48 +122,57 @@ const SECTIONS: Record<string, SettingsSection[]> = {
 		},
 		{ title: 'Disc titles', keys: ['min_title_length_seconds'] },
 		{
-			title: 'Main feature',
-			blurb: 'Which variant of the film ARM rips when a disc holds it several times at the same length.',
-			keys: ['preferred_audio_languages']
-		},
-		{
-			title: 'Raw rips',
-			blurb: 'What happens to a disc rip in /raw once the sessions applied to it are done.',
-			keys: ['default_retention_policy']
-		},
-		{
 			title: 'Review gate',
 			blurb: 'With "Review first", how long ARM waits for you to check the title before it rips anyway.',
 			keys: ['hold_for_review', 'manual_wait_seconds']
+		},
+		{
+			title: 'Disc reading',
+			blurb: 'How MakeMKV rips a DVD or Blu-ray.',
+			// The threshold is shown whatever the method: a disc image reads with Auto where the method is the whole
+			// disc, and a drive can have Auto as its own method.
+			keys: ['rip_method', 'rip_auto_full_disc_percent', 'rip_end_on_completion_message']
 		},
 		{
 			title: 'Decryption data',
 			blurb: 'Key material MakeMKV needs for protected discs, refreshed in the background.',
 			keys: ['community_keydb_enabled', 'makemkv_sdf_enabled']
 		},
-		{ title: 'ISO Ripping', keys: ['max_parallel_iso_rips'] }
+		{ title: 'ISO Ripping', keys: ['max_parallel_iso_rips'] },
+		{
+			title: 'Raw files',
+			blurb: 'The files MakeMKV writes before they are transcoded or moved into your library.',
+			keys: ['remove_raw_on_abandon', 'remove_raw_on_delete']
+		}
 	],
 	Transcoding: [
 		{ title: 'Transcoding', keys: ['transcode_enabled', 'transcode_capable'], hidden: ['transcode_capable'] },
-		{ title: 'Concurrency', keys: ['max_parallel_transcodes'] }
+		{ title: 'Transcode GPUs', keys: [], custom: 'gpus' },
+		{
+			title: 'Transcode concurrency',
+			keys: ['max_parallel_transcodes', 'max_parallel_cpu_transcodes', 'max_parallel_audio_transcodes'],
+			custom: 'concurrency'
+		},
+		{
+			title: 'Performance',
+			keys: ['max_parallel_stages'],
+			onlyWhen: {
+				flag: 'stages_copy',
+				offNote:
+					'Staging is inside raw, so each stage is an instant hard link with nothing to copy. Set a staging folder outside raw to use this.'
+			}
+		},
+		{
+			title: 'Automatic changes',
+			blurb: 'What the transcoder changes on its own in HandBrake encodes. A transcode profile can override each one.',
+			keys: ['transcode_deinterlace', 'transcode_hw_decode', 'transcode_ten_bit', 'transcode_language_lists']
+		},
+		{
+			title: 'Languages',
+			blurb: 'Preferred languages, in order, for profiles that set no language list of their own.',
+			keys: ['audio_languages', 'subtitle_languages']
+		}
 	]
-};
-
-/** Maps the four key field keys (the Keys tab's "API keys" and "MakeMKV" sections) to
- *  the endpoint name POST /api/config/keys/{name}/check expects. */
-export const KEY_CHECK_NAMES: Record<string, 'tmdb' | 'omdb' | 'tvdb' | 'makemkv'> = {
-	tmdb_api_key: 'tmdb',
-	omdb_api_key: 'omdb',
-	tvdb_api_key: 'tvdb',
-	makemkv_key: 'makemkv'
-};
-
-/** Display name per key-check service, for "Couldn't reach {service}". */
-export const KEY_SERVICE_LABEL: Record<'tmdb' | 'omdb' | 'tvdb' | 'makemkv', string> = {
-	tmdb: 'TMDb',
-	omdb: 'OMDb',
-	tvdb: 'TVDB',
-	makemkv: 'MakeMKV'
 };
 
 /** The fields a setup walkthrough step renders: those tagged `setup_step`, in
@@ -200,7 +230,8 @@ export function foldSavedConfig(settings: SettingsData, payload: Record<string, 
 	const saved = Object.fromEntries(
 		Object.entries(payload).map(([k, v]) => [k, secret.has(k) && v != null ? HIDDEN_SECRET : v])
 	);
-	return { ...settings, config: { ...settings.config, ...saved } };
+	// A provider setting (`provider_settings.<id>.<field>`) goes into its provider's settings.
+	return { ...settings, config: foldProviderValues(settings.config, saved) };
 }
 
 /** Display names for config groups whose tab reads differently from the
@@ -215,11 +246,70 @@ export function groupBlurb(group: string): string | undefined {
 	return GROUP_BLURBS[group];
 }
 
+function present(keys: string[], byKey: Map<string, ConfigFieldMeta>): ConfigFieldMeta[] {
+	return keys.map((k) => byKey.get(k)).filter((f): f is ConfigFieldMeta => f !== undefined);
+}
+
+/** The fields `section` owns: its listed keys, then the fields it claims that no earlier section placed. */
+function sectionOwn(
+	section: SettingsSection,
+	fields: ConfigFieldMeta[],
+	byKey: Map<string, ConfigFieldMeta>,
+	placed: Set<string>
+): ConfigFieldMeta[] {
+	const claims = section.claims;
+	const claimed = claims ? fields.filter((f) => claims(f) && !placed.has(f.key)) : [];
+	return [...present(section.keys, byKey), ...claimed];
+}
+
+/** A declared section's fields, split into its layout buckets. */
+function sectionGroup(
+	section: SettingsSection,
+	own: ConfigFieldMeta[],
+	byKey: Map<string, ConfigFieldMeta>
+): SectionFieldGroups {
+	if (section.custom) {
+		return {
+			title: section.title,
+			blurb: section.blurb,
+			custom: section.custom,
+			columns: [],
+			fields: [],
+			advanced: []
+		};
+	}
+	const columns = (section.columns ?? []).map((col) => present(col, byKey)).filter((col) => col.length > 0);
+	const advanced = present(section.advanced ?? [], byKey);
+	const elsewhere = new Set([...columns.flat(), ...advanced].map((f) => f.key).concat(section.hidden ?? []));
+	return {
+		title: section.title,
+		blurb: section.blurb,
+		note: section.note,
+		hideFieldHelp: section.hideFieldHelp,
+		onlyWhen: section.onlyWhen,
+		columns,
+		fields: own.filter((f) => !elsewhere.has(f.key)),
+		advanced
+	};
+}
+
+/** One section per provider for the provider settings no declared section placed, titled with its label. */
+function providerSections(fields: ConfigFieldMeta[]): SectionFieldGroups[] {
+	const byProvider = new Map<string, ConfigFieldMeta[]>();
+	for (const f of fields) {
+		const id = parseProviderFieldKey(f.key)?.provider;
+		if (id) byProvider.set(id, [...(byProvider.get(id) ?? []), f]);
+	}
+	return [...byProvider].map(([id, own]) => ({ title: providerLabel(id), columns: [], fields: own, advanced: [] }));
+}
+
 /** Split `fields` into the sections declared for `group`, in declared order,
- *  dropping empty sections and appending unmapped fields under the group
- *  name. Each section's own keys are further split into `columns`,
- *  `advanced` and the remaining `fields`, so a key named in `columns` or
- *  `advanced` is never repeated in `fields`. */
+ *  dropping a section none of whose keys are present (a keyless custom
+ *  section always stays), then a section per provider for its remaining
+ *  settings, and appending other unmapped fields under the group name. Each
+ *  section's own keys are further split into `columns`, `advanced` and the
+ *  remaining `fields`, so a key named in `columns` or `advanced` is never
+ *  repeated in `fields`. */
 export function sectionFields(group: string, allFields: ConfigFieldMeta[]): SectionFieldGroups[] {
 	// A `part_of` field is rendered by its owner's widget, never on its own.
 	const fields = allFields.filter((f) => f.part_of == null);
@@ -227,46 +317,15 @@ export function sectionFields(group: string, allFields: ConfigFieldMeta[]): Sect
 	const placed = new Set<string>();
 	const out: SectionFieldGroups[] = [];
 	for (const section of SECTIONS[group] ?? []) {
-		const own = section.keys.map((k) => byKey.get(k)).filter((f): f is ConfigFieldMeta => f !== undefined);
-		if (own.length === 0) continue;
+		const own = sectionOwn(section, fields, byKey, placed);
+		const keyless = section.custom !== undefined && section.keys.length === 0 && !section.claims;
+		if (own.length === 0 && !keyless) continue;
 		own.forEach((f) => placed.add(f.key));
-
-		if (section.custom) {
-			out.push({
-				title: section.title,
-				blurb: section.blurb,
-				custom: section.custom,
-				columns: [],
-				fields: [],
-				advanced: []
-			});
-			continue;
-		}
-
-		const columns = (section.columns ?? [])
-			.map((col) => col.map((k) => byKey.get(k)).filter((f): f is ConfigFieldMeta => f !== undefined))
-			.filter((col) => col.length > 0);
-		const columnKeys = new Set(columns.flat().map((f) => f.key));
-
-		const advanced = (section.advanced ?? [])
-			.map((k) => byKey.get(k))
-			.filter((f): f is ConfigFieldMeta => f !== undefined);
-		const advancedKeys = new Set(advanced.map((f) => f.key));
-
-		const hiddenKeys = new Set(section.hidden ?? []);
-		const plainFields = own.filter((f) => !columnKeys.has(f.key) && !advancedKeys.has(f.key) && !hiddenKeys.has(f.key));
-
-		out.push({
-			title: section.title,
-			blurb: section.blurb,
-			note: section.note,
-			hideFieldHelp: section.hideFieldHelp,
-			columns,
-			fields: plainFields,
-			advanced
-		});
+		out.push(sectionGroup(section, own, byKey));
 	}
 	const rest = fields.filter((f) => !placed.has(f.key));
-	if (rest.length > 0) out.push({ title: group, columns: [], fields: rest, advanced: [] });
+	out.push(...providerSections(rest));
+	const other = rest.filter((f) => parseProviderFieldKey(f.key) === null);
+	if (other.length > 0) out.push({ title: group, columns: [], fields: other, advanced: [] });
 	return out;
 }

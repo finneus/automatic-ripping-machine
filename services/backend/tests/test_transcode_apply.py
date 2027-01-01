@@ -2,7 +2,7 @@ import pytest
 
 
 from arm_backend.path_template import TemplateValidationError
-from arm_backend.transcode_apply import _build_track_ctx, compute_outputs, stat_exists
+from arm_backend.transcode_apply import _build_track_ctx, compute_outputs
 from arm_common import (
     ContainerFormat,
     DiscType,
@@ -66,7 +66,7 @@ def test_compute_outputs_movie_happy_path() -> None:
     job = _job()
     sess = _movie_session("{title} ({year})/{title} ({year}) - {transcode_slug}.{ext}")
     tp = _movie_preset()
-    resolved = compute_outputs(job, [_video_track(1)], sess, tp)
+    resolved = compute_outputs(job, [_video_track(1)], sess, tp, ())
     assert len(resolved) == 1
     assert resolved[0].track_id == "trk_1"
     assert resolved[0].output_path == "Iron Man (2008)/Iron Man (2008) - plex-1080p-h-265.mkv"
@@ -79,7 +79,7 @@ def test_compute_outputs_skips_non_relevant_track_kinds() -> None:
     audio = Track(
         id="trk_a", job_id="job_01JZXR7K3M5Q8N4VWA00000001", kind=TrackKind.AUDIO_TRACK, index=2, source_ref="2"
     )
-    resolved = compute_outputs(job, [_video_track(1), audio], sess, tp)
+    resolved = compute_outputs(job, [_video_track(1), audio], sess, tp, ())
     assert len(resolved) == 1
     assert resolved[0].track_id == "trk_1"
 
@@ -89,30 +89,13 @@ def test_compute_outputs_empty_token_raises() -> None:
     sess = _movie_session("{title} ({year})/{title} - {transcode_slug}.{ext}")
     tp = _movie_preset()
     with pytest.raises(TemplateValidationError, match="resolved empty"):
-        compute_outputs(job, [_video_track(1)], sess, tp)
-
-
-@pytest.mark.parametrize("template", ["/{title} ({year})/{title}.{ext}", "../{title}/{title}.{ext}"])
-def test_compute_outputs_refuses_a_stored_template_that_leaves_the_media_root(template: str) -> None:
-    """A session saved before validation refused such templates still can't route a write outside the media root."""
-    with pytest.raises(TemplateValidationError, match="leaves the media root"):
-        compute_outputs(_job(), [_video_track(1)], _movie_session(template), _movie_preset())
-
-
-def test_stat_exists_never_looks_outside_the_media_root(tmp_path) -> None:
-    media_root = tmp_path / "media"
-    media_root.mkdir()
-    (tmp_path / "outside.mkv").write_text("x")
-    (media_root / "inside.mkv").write_text("x")
-    assert stat_exists(media_root, "inside.mkv") is True
-    assert stat_exists(media_root, "../outside.mkv") is False
-    assert stat_exists(media_root, str(tmp_path / "outside.mkv")) is False
+        compute_outputs(job, [_video_track(1)], sess, tp, ())
 
 
 def test_compute_outputs_drops_empty_optional_year() -> None:
     job = _job(year=None)
     sess = _movie_session("{title} ({year?})/{title} ({year?}).{ext}")
-    [task] = compute_outputs(job, [_video_track(1)], sess, _movie_preset())
+    [task] = compute_outputs(job, [_video_track(1)], sess, _movie_preset(), ())
     assert task.output_path == "Iron Man/Iron Man.mkv"
 
 
@@ -120,7 +103,7 @@ def test_compute_outputs_token_used_required_and_optional_stays_required() -> No
     job = _job(year=None)
     sess = _movie_session("{title} ({year?})/{title} {year}.{ext}")
     with pytest.raises(TemplateValidationError, match=r"token \{year\} resolved empty.*\{year\?\}"):
-        compute_outputs(job, [_video_track(1)], sess, _movie_preset())
+        compute_outputs(job, [_video_track(1)], sess, _movie_preset(), ())
 
 
 def test_compute_outputs_no_optional_hint_for_never_optional_token(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -129,7 +112,7 @@ def test_compute_outputs_no_optional_hint_for_never_optional_token(monkeypatch: 
     monkeypatch.setattr(transcode_apply, "_build_track_ctx", lambda *a, **k: {"title": "Iron Man", "ext": ""})
     sess = _movie_session("{title}.{ext}")
     with pytest.raises(TemplateValidationError, match=r"token \{ext\} resolved empty") as exc:
-        compute_outputs(_job(), [_video_track(1)], sess, _movie_preset())
+        compute_outputs(_job(), [_video_track(1)], sess, _movie_preset(), ())
     assert "optional" not in str(exc.value)
 
 
@@ -151,7 +134,7 @@ def test_compute_outputs_iso_no_transcode_preset() -> None:
     # preset *will* fail on `{ext}` at apply time. The seeder template uses a
     # literal `.iso` extension instead, which is the right pattern; verify that.
     sess.output_path_template = "{title} ({year})/{title} ({year}).iso"
-    resolved = compute_outputs(job, [track], sess, None)
+    resolved = compute_outputs(job, [track], sess, None, ())
     assert len(resolved) == 1
     assert resolved[0].output_path == "Iron Man (2008)/Iron Man (2008).iso"
 
@@ -163,14 +146,14 @@ def test_compute_outputs_archive_multiple_tracks() -> None:
     )
     tp = _movie_preset()
     tracks = [_video_track(1, 7800), _video_track(2, 1200), _video_track(3, 600)]
-    resolved = compute_outputs(job, tracks, sess, tp)
+    resolved = compute_outputs(job, tracks, sess, tp, ())
     paths = [r.output_path for r in resolved]
     assert paths[0] == "Iron Man (2008)/Iron Man (2008) - Track 02 (02h10m) - plex-1080p-h-265.mkv"
     assert paths[1] == "Iron Man (2008)/Iron Man (2008) - Track 03 (00h20m) - plex-1080p-h-265.mkv"
     assert paths[2] == "Iron Man (2008)/Iron Man (2008) - Track 04 (00h10m) - plex-1080p-h-265.mkv"
 
 
-def test_compute_outputs_tv_with_metadata_season_disc() -> None:
+def test_compute_outputs_tv_with_job_season_disc() -> None:
     job = Job(
         id="job_01JZXR7K3M5Q8N4VWA0000000E",
         drive_id="drv_x",
@@ -178,7 +161,8 @@ def test_compute_outputs_tv_with_metadata_season_disc() -> None:
         title="Battlestar Galactica",
         year=2004,
         status=JobStatus.RIPPED,
-        metadata_json={"season": "01", "disc": "02"},
+        season=1,
+        disc_number=2,
     )
     sess = Session(
         id="ses_tv",
@@ -199,7 +183,7 @@ def test_compute_outputs_tv_with_metadata_season_disc() -> None:
         source_ref="1",
         expected_duration_seconds=2700,
     )
-    resolved = compute_outputs(job, [track], sess, tp)
+    resolved = compute_outputs(job, [track], sess, tp, ())
     assert resolved[0].output_path == ("Battlestar Galactica (2004)/Season 01/S01D02T02 - plex-tv-1080p-h-265.mkv")
 
 
@@ -233,7 +217,7 @@ def _tv_job(title: str = "My Show", year: int = 2020) -> Job:
         year=year,
         status=JobStatus.RIPPED,
         media_type=MediaType.TV,
-        metadata_json={"season": "01", "disc": "01"},
+        season=1,
     )
 
 
@@ -272,7 +256,7 @@ def test_excluded_track_skipped() -> None:
     sess = _tv_session("{show} ({year})/S01E{track} - {transcode_slug}.{ext}")
     tp = _tv_preset()
     tracks = [_tv_track(1), _tv_track(2, excluded=True)]
-    resolved = compute_outputs(job, tracks, sess, tp)
+    resolved = compute_outputs(job, tracks, sess, tp, ())
     assert len(resolved) == 1
     assert resolved[0].track_id == "trk_1"
 
@@ -292,7 +276,7 @@ def test_per_track_title_overrides_job() -> None:
         source_ref="1",
         title="Episode A",
     )
-    resolved = compute_outputs(job, [track], sess, tp)
+    resolved = compute_outputs(job, [track], sess, tp, ())
     assert "Episode A" in resolved[0].output_path
     assert "Iron Man" not in resolved[0].output_path
 
@@ -312,7 +296,7 @@ def test_null_track_title_inherits_job() -> None:
         source_ref="1",
         title=None,
     )
-    resolved = compute_outputs(job, [track], sess, tp)
+    resolved = compute_outputs(job, [track], sess, tp, ())
     assert "Iron Man" in resolved[0].output_path
 
 
@@ -329,7 +313,7 @@ def test_episode_tokens_render_per_track() -> None:
         _tv_track(1, episode_number=1, episode_name="Pilot"),
         _tv_track(2, episode_number=2, episode_name="Part Two"),
     ]
-    resolved = compute_outputs(job, tracks, sess, tp)
+    resolved = compute_outputs(job, tracks, sess, tp, ())
     assert len(resolved) == 2
     assert "01" in resolved[0].output_path and "Pilot" in resolved[0].output_path
     assert "02" in resolved[1].output_path and "Part Two" in resolved[1].output_path
@@ -346,7 +330,7 @@ def test_unedited_episode_token_raises() -> None:
     # episode_number is None → episode token resolves to "" → TemplateValidationError
     tracks = [_tv_track(1, episode_number=None)]
     with pytest.raises(TemplateValidationError, match="resolved empty"):
-        compute_outputs(job, tracks, sess, tp)
+        compute_outputs(job, tracks, sess, tp, ())
 
 
 # ── 6. custom_filename overrides rendered name, preserves directory ──
@@ -357,7 +341,7 @@ def test_custom_filename_overrides_name_keeps_dir() -> None:
     sess = _tv_session("{show} ({year})/Season {season}/{show} S01E{track} - {transcode_slug}.{ext}")
     tp = _tv_preset()
     track = _tv_track(1, custom_filename="S01E01")
-    resolved = compute_outputs(job, [track], sess, tp)
+    resolved = compute_outputs(job, [track], sess, tp, ())
     path = resolved[0].output_path
     # Filename should be "S01E01.mkv"; directory should be template-rendered
     assert path.endswith("S01E01.mkv")
@@ -370,7 +354,7 @@ def test_custom_filename_already_has_correct_ext_no_double() -> None:
     sess = _tv_session("{show} ({year})/Season {season}/{show} S01E{track} - {transcode_slug}.{ext}")
     tp = _tv_preset()
     track = _tv_track(1, custom_filename="S01E01.mkv")
-    resolved = compute_outputs(job, [track], sess, tp)
+    resolved = compute_outputs(job, [track], sess, tp, ())
     path = resolved[0].output_path
     assert path.endswith("S01E01.mkv")
     assert not path.endswith(".mkv.mkv")
@@ -382,16 +366,14 @@ def test_custom_filename_different_ext_stripped_and_resolved_ext_appended() -> N
     sess = _tv_session("{show} ({year})/Season {season}/{show} S01E{track} - {transcode_slug}.{ext}")
     tp = _tv_preset()
     track = _tv_track(1, custom_filename="S01E01.avi")
-    resolved = compute_outputs(job, [track], sess, tp)
+    resolved = compute_outputs(job, [track], sess, tp, ())
     path = resolved[0].output_path
     assert path.endswith("S01E01.mkv")
     assert not path.endswith(".avi.mkv")
 
 
-def test_tv_tokens_prefer_job_columns_over_metadata(tmp_path) -> None:
-    """{season}/{disc} read jobs.season / jobs.disc_number (zero-padded)
-    and only fall back to the legacy metadata keys; the two can no longer
-    disagree silently once resolve lifts the keys."""
+def test_tv_tokens_read_the_job_columns(tmp_path) -> None:
+    """{season}/{disc} read jobs.season / jobs.disc_number, zero-padded."""
     job = Job(
         id="job_tv2",
         drive_id="drv_x",
@@ -399,7 +381,7 @@ def test_tv_tokens_prefer_job_columns_over_metadata(tmp_path) -> None:
         title="Battlestar Galactica",
         year=2004,
         status=JobStatus.RIPPED,
-        metadata_json={"season": "09", "disc": "09"},  # stale legacy keys lose
+        metadata_json={},
     )
     job.season = 1
     job.disc_number = 2
@@ -422,8 +404,35 @@ def test_tv_tokens_prefer_job_columns_over_metadata(tmp_path) -> None:
         source_ref="3",
         expected_duration_seconds=2700,
     )
-    resolved = compute_outputs(job, [track], sess, tp)
+    resolved = compute_outputs(job, [track], sess, tp, ())
     assert resolved[0].output_path.startswith("Battlestar Galactica (2004)/Season 01/S01D02T04 - ")
+
+
+def test_season_token_ignores_a_top_level_season_key() -> None:
+    job = _tv_job()
+    job.season = None
+    job.metadata_json = {"season": "09"}
+    track = _tv_track(1)
+
+    assert _build_track_ctx(job, track, _tv_preset())["season"] == ""
+
+
+def test_disc_token_ignores_a_top_level_disc_key() -> None:
+    job = _tv_job()
+    job.disc_number = None
+    job.metadata_json = {"disc": "02"}
+    track = _tv_track(1)
+
+    assert _build_track_ctx(job, track, _tv_preset())["disc"] == ""
+
+
+def test_artist_and_album_tokens_ignore_top_level_artist_album() -> None:
+    job = _tv_job()
+    job.metadata_json = {"artist": "Bjork", "album": "Homogenic"}
+    ctx = _build_track_ctx(job, _tv_track(1), _tv_preset())
+
+    assert ctx["artist"] == ""
+    assert ctx["album"] == ""
 
 
 def test_season_token_prefers_track_season() -> None:
@@ -447,7 +456,7 @@ def test_season_token_prefers_track_season() -> None:
         source_ref="1",
         season=3,
     )
-    resolved = compute_outputs(job, [track], sess, tp)
+    resolved = compute_outputs(job, [track], sess, tp, ())
     assert resolved[0].output_path.startswith("Show (2020)/Season 03/Show S03E02 - ")
 
 
@@ -472,7 +481,7 @@ def test_season_token_falls_back_to_job_season() -> None:
         source_ref="1",
         season=None,
     )
-    resolved = compute_outputs(job, [track], sess, tp)
+    resolved = compute_outputs(job, [track], sess, tp, ())
     assert resolved[0].output_path.startswith("Show (2020)/Season 02/Show S02E02 - ")
 
 
@@ -505,7 +514,7 @@ def test_tv_template_skips_episode_tokens_for_non_episode_titles() -> None:
     ]
     sess = _tv_session(template)
     tp = _tv_preset()
-    out = {r.track_id: r.output_path for r in compute_outputs(job, tracks, sess, tp)}
+    out = {r.track_id: r.output_path for r in compute_outputs(job, tracks, sess, tp, ())}
     assert out["trk_1"] == "Show/Season 01/Show - S01E01 - Pilot.mkv"
     # Distinct paths: the dangling "E" is dropped and the track number is
     # appended (the template has no {track}), so bonus titles never collide.
@@ -519,7 +528,7 @@ def test_bonus_title_gets_no_track_suffix_when_template_has_track() -> None:
     tracks = [_tv_track(2, role=TrackRole.EXTRA), _tv_track(3, role=TrackRole.EXTRA)]
     sess = _tv_session(template)
     tp = _tv_preset()
-    out = {r.track_id: r.output_path for r in compute_outputs(job, tracks, sess, tp)}
+    out = {r.track_id: r.output_path for r in compute_outputs(job, tracks, sess, tp, ())}
     assert out == {
         "trk_2": "Show/Season 01/Show - S01 - T03.mkv",
         "trk_3": "Show/Season 01/Show - S01 - T04.mkv",
@@ -533,7 +542,7 @@ def test_bonus_title_tidies_only_segments_with_an_empty_episode_token() -> None:
     job = _tv_job(title="Show")
     sess = _tv_session(template)
     tp = _tv_preset()
-    out = compute_outputs(job, [_tv_track(4, role=TrackRole.EXTRA)], sess, tp)
+    out = compute_outputs(job, [_tv_track(4, role=TrackRole.EXTRA)], sess, tp, ())
     assert out[0].output_path == "Show  -  Collection/Season 01/Show - S01 - T05.mkv"
 
 
@@ -544,7 +553,7 @@ def test_bonus_title_keeps_e_that_is_not_dangling() -> None:
     job = _tv_job(title="Show")
     sess = _tv_session(template)
     tp = _tv_preset()
-    out = compute_outputs(job, [_tv_track(5, role=TrackRole.EXTRA)], sess, tp)
+    out = compute_outputs(job, [_tv_track(5, role=TrackRole.EXTRA)], sess, tp, ())
     assert out[0].output_path == "Show/S01Extras - T06"
 
 
@@ -555,7 +564,7 @@ def test_episode_role_with_empty_episode_still_fails() -> None:
     sess = _tv_session(template)
     tp = _tv_preset()
     with pytest.raises(TemplateValidationError):
-        compute_outputs(job, [track], sess, tp)
+        compute_outputs(job, [track], sess, tp, ())
 
 
 def test_unknown_role_on_tv_disc_keeps_strict_check() -> None:
@@ -565,7 +574,7 @@ def test_unknown_role_on_tv_disc_keeps_strict_check() -> None:
     sess = _tv_session(template)
     tp = _tv_preset()
     with pytest.raises(TemplateValidationError):
-        compute_outputs(job, [track], sess, tp)
+        compute_outputs(job, [track], sess, tp, ())
 
 
 def test_unidentified_job_on_tv_session_role_none_keeps_strict_check() -> None:
@@ -579,7 +588,7 @@ def test_unidentified_job_on_tv_session_role_none_keeps_strict_check() -> None:
     sess = _tv_session(template)
     tp = _tv_preset()
     with pytest.raises(TemplateValidationError):
-        compute_outputs(job, [track], sess, tp)
+        compute_outputs(job, [track], sess, tp, ())
 
 
 def test_tidy_raises_when_a_path_segment_becomes_empty() -> None:
@@ -592,7 +601,7 @@ def test_tidy_raises_when_a_path_segment_becomes_empty() -> None:
     sess = _tv_session(template)
     tp = _tv_preset()
     with pytest.raises(TemplateValidationError):
-        compute_outputs(job, [track], sess, tp)
+        compute_outputs(job, [track], sess, tp, ())
 
 
 def test_tidy_raises_when_the_final_segment_becomes_empty() -> None:
@@ -603,7 +612,7 @@ def test_tidy_raises_when_the_final_segment_becomes_empty() -> None:
     sess = _tv_session(template)
     tp = _tv_preset()
     with pytest.raises(TemplateValidationError):
-        compute_outputs(job, [_tv_track(1, role=TrackRole.EXTRA)], sess, tp)
+        compute_outputs(job, [_tv_track(1, role=TrackRole.EXTRA)], sess, tp, ())
 
 
 def test_bonus_title_with_only_an_extension_gets_a_bare_track_name() -> None:
@@ -611,7 +620,7 @@ def test_bonus_title_with_only_an_extension_gets_a_bare_track_name() -> None:
     job = _tv_job(title="Show")
     sess = _tv_session(template)
     tp = _tv_preset()
-    out = compute_outputs(job, [_tv_track(6, role=TrackRole.EXTRA)], sess, tp)
+    out = compute_outputs(job, [_tv_track(6, role=TrackRole.EXTRA)], sess, tp, ())
     assert out[0].output_path == "Show/T07.mkv"
 
 
@@ -630,7 +639,7 @@ def test_paths_without_skipped_tokens_are_untouched() -> None:
         source_ref="1",
         role=TrackRole.MAIN,
     )
-    resolved = compute_outputs(job, [track], sess, tp)
+    resolved = compute_outputs(job, [track], sess, tp, ())
     assert resolved[0].output_path == "Arrival (2016)/Arrival (2016)  -  plex-1080p-h-265.mkv"
 
 
@@ -645,7 +654,7 @@ def test_bonus_title_with_an_empty_optional_year() -> None:
     ]
     sess = _tv_session(template)
     tp = _tv_preset()
-    out = {r.track_id: r.output_path for r in compute_outputs(job, tracks, sess, tp)}
+    out = {r.track_id: r.output_path for r in compute_outputs(job, tracks, sess, tp, ())}
     assert out == {
         "trk_1": "Show/Season 01/Show - S01E01 - Pilot.mkv",
         "trk_2": "Show/Season 01/Show - S01 - T03.mkv",
@@ -663,7 +672,7 @@ def test_bonus_title_drops_a_segment_made_only_of_an_empty_optional_token() -> N
     ]
     sess = _tv_session(template)
     tp = _tv_preset()
-    out = {r.track_id: r.output_path for r in compute_outputs(job, tracks, sess, tp)}
+    out = {r.track_id: r.output_path for r in compute_outputs(job, tracks, sess, tp, ())}
     assert out == {
         "trk_1": "Show/Season 01/Show - S01E01 - Pilot.mkv",
         "trk_2": "Show/Season 01/Show - S01 - T03.mkv",
@@ -688,12 +697,12 @@ def _backup_track() -> Track:
 
 
 def test_compute_outputs_files_a_disc_backup_as_the_title_folder() -> None:
-    resolved = compute_outputs(_job(), [_backup_track()], _backup_session(), None)
+    resolved = compute_outputs(_job(), [_backup_track()], _backup_session(), None, ())
     assert [r.output_path for r in resolved] == ["Iron Man (2008)"]
 
 
 def test_compute_outputs_disc_backup_without_a_year_drops_the_parentheses() -> None:
-    resolved = compute_outputs(_job(title="IRON_MAN", year=None), [_backup_track()], _backup_session(), None)
+    resolved = compute_outputs(_job(title="IRON_MAN", year=None), [_backup_track()], _backup_session(), None, ())
     assert [r.output_path for r in resolved] == ["IRON_MAN"]
 
 
@@ -710,7 +719,7 @@ def test_per_track_movie_drops_the_track_label() -> None:
     job = _job(title="Sci Fi Creature Classics", year=None)
     track = _video_track(1)
     track.title, track.year = "The Mole People", 1956
-    path = compute_outputs(job, [track], _movie_session(_PLEX), _plex_preset())[0].output_path
+    path = compute_outputs(job, [track], _movie_session(_PLEX), _plex_preset(), ())[0].output_path
     assert path == "The Mole People (1956)/The Mole People (1956) - plex-1080p-h265.mkv"
 
 
@@ -720,19 +729,19 @@ def test_a_track_named_without_a_year_takes_no_year_from_the_disc() -> None:
     job = _job(title="Box Set", year=2006)
     track = _video_track(1)
     track.title, track.year = "The Mole People", None
-    path = compute_outputs(job, [track], _movie_session(_PLEX), _plex_preset())[0].output_path
+    path = compute_outputs(job, [track], _movie_session(_PLEX), _plex_preset(), ())[0].output_path
     assert path == "The Mole People/The Mole People - plex-1080p-h265.mkv"
 
 
 def test_an_untitled_track_keeps_the_disc_year() -> None:
     job = _job(title="Box Set", year=2006)
-    path = compute_outputs(job, [_video_track(1)], _movie_session(_PLEX), _plex_preset())[0].output_path
+    path = compute_outputs(job, [_video_track(1)], _movie_session(_PLEX), _plex_preset(), ())[0].output_path
     assert path == "Box Set (2006)/Box Set (2006) (Track 02) - plex-1080p-h265.mkv"
 
 
 def test_untitled_track_is_numbered_from_one_after_the_disc_title() -> None:
     job = _job(title="SCI FI CREATURE CLASSICS", year=None)
-    path = compute_outputs(job, [_video_track(2)], _movie_session(_PLEX), _plex_preset())[0].output_path
+    path = compute_outputs(job, [_video_track(2)], _movie_session(_PLEX), _plex_preset(), ())[0].output_path
     assert path == "SCI FI CREATURE CLASSICS/SCI FI CREATURE CLASSICS (Track 03) - plex-1080p-h265.mkv"
 
 
@@ -740,7 +749,7 @@ def test_edition_names_the_cut() -> None:
     job = _job(title="Blade Runner", year=1982)
     track = _video_track(0)
     track.title, track.year, track.edition = "Blade Runner", 1955, "Director's Cut"
-    path = compute_outputs(job, [track], _movie_session(_PLEX), _plex_preset())[0].output_path
+    path = compute_outputs(job, [track], _movie_session(_PLEX), _plex_preset(), ())[0].output_path
     assert path == "Blade Runner (1955) [Director's Cut]/Blade Runner (1955) [Director's Cut] - plex-1080p-h265.mkv"
 
 
@@ -748,7 +757,7 @@ def test_no_year_and_no_edition_leave_a_clean_name() -> None:
     job = _job(title="The Mole People", year=None)
     track = _video_track(0)
     track.title = "The Mole People"
-    path = compute_outputs(job, [track], _movie_session(_PLEX), _plex_preset())[0].output_path
+    path = compute_outputs(job, [track], _movie_session(_PLEX), _plex_preset(), ())[0].output_path
     assert path == "The Mole People/The Mole People - plex-1080p-h265.mkv"
 
 
@@ -757,13 +766,72 @@ def test_a_reincluded_track_gets_an_output() -> None:
     track = _video_track(1)
     track.excluded = True
     sess, tp = _movie_session(_PLEX), _plex_preset()
-    assert compute_outputs(job, [track], sess, tp) == []
+    assert compute_outputs(job, [track], sess, tp, ()) == []
     track.excluded = False
-    assert [r.track_id for r in compute_outputs(job, [track], sess, tp)] == ["trk_1"]
+    assert [r.track_id for r in compute_outputs(job, [track], sess, tp, ())] == ["trk_1"]
 
 
 def test_tv_track_token_is_numbered_from_one() -> None:
     job = _job(title="Show", year=None)
     track = _video_track(0)
     sess = _tv_session("{show}/T{track} - {transcode_slug}.{ext}")
-    assert compute_outputs(job, [track], sess, _plex_preset())[0].output_path == "Show/T01 - plex-1080p-h265.mkv"
+    assert compute_outputs(job, [track], sess, _plex_preset(), ())[0].output_path == "Show/T01 - plex-1080p-h265.mkv"
+
+
+@pytest.mark.parametrize("title", ["../../etc", "/etc/passwd", "..", "a/../../b", "x\x00y"])
+def test_compute_outputs_keeps_hostile_titles_inside_the_media_root(title: str) -> None:
+    sess = _movie_session("{title}/{title} - {transcode_slug}.{ext}")
+    try:
+        [task] = compute_outputs(_job(title=title), [_video_track(1)], sess, _movie_preset(), ())
+    except TemplateValidationError:
+        return
+    parts = task.output_path.split("/")
+    assert not task.output_path.startswith("/")
+    assert ".." not in parts
+    assert "\x00" not in task.output_path
+
+
+def test_bonus_title_tidied_into_a_parent_segment_raises() -> None:
+    """Tidying runs after the per-segment check, so `..-{episode}` becomes `..` for a bonus
+    title; the joined path is checked again and refused."""
+    template = "..-{episode}/{show} - S{season}E{episode}.{ext}"
+    sess = _tv_session(template)
+    with pytest.raises(TemplateValidationError, match="media root"):
+        compute_outputs(_tv_job(title="Show"), [_tv_track(2, role=TrackRole.EXTRA)], sess, _tv_preset(), ())
+
+
+def _version_track(idx: int, source_ref: str) -> Track:
+    return Track(
+        id=f"trk_{idx}",
+        job_id="job_01JZXR7K3M5Q8N4VWA00000001",
+        kind=TrackKind.VIDEO_TITLE,
+        index=idx,
+        source_ref=source_ref,
+        expected_duration_seconds=9800,
+    )
+
+
+def test_every_built_in_movie_template_gives_a_disc_of_versions_distinct_paths() -> None:
+    """A main feature, its other angle, a shorter copy and an extra, all ticked: no two share a path."""
+    from arm_backend.seeders import SESSIONS
+
+    tracks = [
+        _version_track(2, "00102.mpls"),
+        _version_track(3, "00334.mpls:1"),
+        _version_track(4, "00334.mpls:2"),
+        _version_track(5, "00342.mpls"),
+    ]
+    templates = [s["output_path_template"] for s in SESSIONS if s["media_type"] == MediaType.MOVIE]
+    assert templates
+    for template in templates:
+        paths = [r.output_path for r in compute_outputs(_job(), tracks, _movie_session(template), _movie_preset(), ())]
+        assert len(paths) == 4 and len(set(paths)) == 4, (template, paths)
+
+
+def test_a_custom_movie_template_without_a_per_title_token_resolves_ticked_titles_to_one_path() -> None:
+    """Not told apart here on purpose: apply refuses the job as `duplicate_in_request` so the operator fixes
+    the template (test_apply_duplicate_in_request_collision_for_multi_track_no_track_token)."""
+    sess = _movie_session("{title} ({year?})/{title} ({year?}).{ext}")
+    tracks = [_version_track(3, "00334.mpls:1"), _version_track(4, "00334.mpls:2")]
+    paths = [r.output_path for r in compute_outputs(_job(), tracks, sess, _movie_preset(), ())]
+    assert paths[0] == paths[1]

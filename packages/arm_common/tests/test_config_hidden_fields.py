@@ -1,6 +1,5 @@
-"""Tier-1 settings audit: notification_apprise_urls is hidden from the editable surface (registry +
-ConfigUpdateRequest) but stays readable in ConfigView for back-compat. default_retention_policy is editable again now
-that raw_retention acts on it."""
+"""Settings audit: notification_apprise_urls is hidden from the editable
+surface (registry + ConfigUpdateRequest) but stays readable in ConfigView."""
 
 from arm_common.config_metadata import CONFIG_FIELD_META
 from arm_common.schemas import ConfigUpdateRequest, ConfigView
@@ -20,9 +19,3 @@ def test_hidden_fields_not_editable():
 def test_hidden_fields_still_readable_in_view():
     view_fields = set(ConfigView.model_fields)
     assert _HIDDEN <= view_fields, f"lost from ConfigView: {_HIDDEN - view_fields}"
-
-
-def test_retention_policy_is_registered_and_editable():
-    meta = next(m for m in CONFIG_FIELD_META if m.key == "default_retention_policy")
-    assert meta.editable and meta.enum_values == ["keep_forever", "prune_after_session"]
-    assert "default_retention_policy" in ConfigUpdateRequest.model_fields

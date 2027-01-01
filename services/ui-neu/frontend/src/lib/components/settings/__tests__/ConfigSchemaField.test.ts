@@ -3,6 +3,9 @@ import { renderComponent, screen, cleanup, fireEvent } from '$lib/testing/render
 import ConfigSchemaField from '../ConfigSchemaField.svelte';
 import type { ConfigFieldMeta } from '$lib/types/api.gen';
 
+// Provider API key fields, as the form keys them (`provider_settings.<provider id>.<field>`).
+const TMDB_KEY = 'provider_settings.tmdb.api_key';
+
 const f = (over: Partial<ConfigFieldMeta>): ConfigFieldMeta => ({
 	key: 'k',
 	group: 'G',
@@ -40,7 +43,7 @@ describe('ConfigSchemaField', () => {
 
 	it('masks a secret field whose value is the <hidden> sentinel', () => {
 		renderComponent(ConfigSchemaField, {
-			props: { field: f({ key: 'tmdb_api_key', type: 'string', tier: 'secret', label: 'TMDb key' }), value: '<hidden>' }
+			props: { field: f({ key: TMDB_KEY, type: 'string', tier: 'secret', label: 'TMDb key' }), value: '<hidden>' }
 		});
 		const input = screen.getByLabelText(/^tmdb key$/i) as HTMLInputElement;
 		expect(input.type).toBe('password');
@@ -97,12 +100,40 @@ describe('ConfigSchemaField', () => {
 		);
 	});
 
+	it.each([
+		['int', 'spinbutton'],
+		['string', 'textbox'],
+		['enum', 'combobox']
+	])('names a %s control by labelledBy instead of its own label', (type, role) => {
+		document.body.insertAdjacentHTML('beforeend', '<h4 id="lane-title">CPU video encodes</h4>');
+		renderComponent(ConfigSchemaField, {
+			props: {
+				field: f({ type, label: 'Max parallel CPU encodes', enum_values: ['a'] }),
+				value: '',
+				labelledBy: 'lane-title'
+			}
+		});
+		expect(screen.getByRole(role, { name: 'CPU video encodes' })).toBeInTheDocument();
+		expect(screen.queryByText('Max parallel CPU encodes')).toBeNull();
+		document.getElementById('lane-title')?.remove();
+	});
+
+	it('names a secret control by labelledBy instead of its own label', () => {
+		document.body.insertAdjacentHTML('beforeend', '<h4 id="key-title">Key</h4>');
+		renderComponent(ConfigSchemaField, {
+			props: { field: f({ type: 'string', tier: 'secret', label: 'API key' }), value: '', labelledBy: 'key-title' }
+		});
+		expect(screen.getByLabelText('Key')).toBeInTheDocument();
+		expect(screen.queryByText('API key')).toBeNull();
+		document.getElementById('key-title')?.remove();
+	});
+
 	it('renders an int field as a compact number input that emits numbers', async () => {
 		renderComponent(ConfigSchemaField, {
 			props: { field: f({ type: 'int', label: 'Match tolerance (seconds)' }), value: 300 }
 		});
 		const input = screen.getByRole('spinbutton', { name: 'Match tolerance (seconds)' });
-		expect(input).toHaveClass('field-control', 'config-schema-field-number');
+		expect(input).toHaveClass('field-control', 'field-control-number');
 		expect(input).toHaveAttribute('step', '1');
 		await fireEvent.input(input, { target: { value: '120' } });
 		expect(input).toHaveValue(120);
@@ -159,7 +190,7 @@ describe('ConfigSchemaField key rows', () => {
 		renderComponent(ConfigSchemaField, {
 			props: {
 				field: f({
-					key: 'tmdb_api_key',
+					key: TMDB_KEY,
 					type: 'string',
 					tier: 'secret',
 					label: 'TMDb key',
@@ -176,7 +207,7 @@ describe('ConfigSchemaField key rows', () => {
 
 	it('toggles a secret between hidden and visible', async () => {
 		renderComponent(ConfigSchemaField, {
-			props: { field: f({ key: 'tmdb_api_key', type: 'string', tier: 'secret', label: 'TMDb key' }), value: 'abc' }
+			props: { field: f({ key: TMDB_KEY, type: 'string', tier: 'secret', label: 'TMDb key' }), value: 'abc' }
 		});
 		const input = screen.getByLabelText('TMDb key') as HTMLInputElement;
 		expect(input.type).toBe('password');
@@ -188,7 +219,7 @@ describe('ConfigSchemaField key rows', () => {
 		const onclear = vi.fn();
 		renderComponent(ConfigSchemaField, {
 			props: {
-				field: f({ key: 'tmdb_api_key', type: 'string', tier: 'secret', label: 'TMDb key' }),
+				field: f({ key: TMDB_KEY, type: 'string', tier: 'secret', label: 'TMDb key' }),
 				value: '<hidden>',
 				onclear
 			}
@@ -196,5 +227,20 @@ describe('ConfigSchemaField key rows', () => {
 		await fireEvent.click(screen.getByRole('button', { name: /remove/i }));
 		expect(onclear).toHaveBeenCalled();
 		expect(screen.getByText('Will be removed')).toBeInTheDocument();
+	});
+
+	it('renders a languages field as labelled chips, and adding a language extends the list', async () => {
+		renderComponent(ConfigSchemaField, {
+			props: {
+				field: f({ key: 'audio_languages', type: 'languages', label: 'Audio languages', help: 'Preferred order' }),
+				value: ['eng']
+			}
+		});
+		expect(screen.getByText('English (eng)')).toBeInTheDocument();
+		expect(screen.getByText('Preferred order')).toBeInTheDocument();
+		await fireEvent.input(screen.getByLabelText('Add value'), { target: { value: 'Japanese' } });
+		await fireEvent.click(screen.getByRole('button', { name: 'Add' }));
+		expect(screen.getByText('English (eng)')).toBeInTheDocument();
+		expect(screen.getByText('Japanese (jpn)')).toBeInTheDocument();
 	});
 });

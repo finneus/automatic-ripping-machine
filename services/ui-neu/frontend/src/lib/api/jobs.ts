@@ -1,10 +1,12 @@
 import type {
+	AcceptIdentityRequest,
 	ExternalIds,
 	JobView,
 	JobDetailView,
 	TrackEditRequest,
 	JobUpdateRequest,
 	BulkDeleteJobsResponse,
+	ProviderView,
 	MetadataSearchResponse,
 	MetadataReleaseDetail,
 	JobNamingPreviewResponse,
@@ -16,11 +18,15 @@ import type {
 	ResolveMatch,
 	ResolveResponse,
 	ApplySessionResponse,
+	SessionApplicationView,
 	ManualTriggerRequest,
 	ManualTriggerResponse,
-	RipAgainResponse
+	RipAgainResponse,
+	TrackStageView,
+	TrackView,
+	WholeDiscRipRequest
 } from '$lib/types/api.gen';
-import { apiFetch, apiFetchResponse, post } from './client';
+import { apiFetch, apiFetchResponse, buildQuery, post } from './client';
 
 // ---------------------------------------------------------------------------
 // Job listing / detail
@@ -82,17 +88,34 @@ export function fetchJob(id: string): Promise<JobDetailView> {
 	return apiFetch<JobDetailView>(`/api/jobs/${id}`);
 }
 
-export function abandonJob(id: string): Promise<JobView> {
-	return apiFetch<JobView>(`/api/jobs/${id}/abandon`, { method: 'POST' });
+// What a confirmation said happens to the raw files, sent along so the action does just that even when the
+// setting changed since this page read it. null (setting not known here) leaves it to the setting.
+const rawQuery = (deleteRaw: boolean | null) => buildQuery({ delete_raw: deleteRaw });
+
+export function abandonJob(id: string, deleteRaw: boolean | null): Promise<JobView> {
+	const body = deleteRaw === null ? {} : { body: JSON.stringify({ delete_raw: deleteRaw }) };
+	return apiFetch<JobView>(`/api/jobs/${id}/abandon`, { method: 'POST', ...body });
 }
 
-export function deleteJob(id: string, deleteRaw = false): Promise<void> {
-	const qs = deleteRaw ? '?delete_raw=true' : '';
-	return apiFetch<void>(`/api/jobs/${id}${qs}`, { method: 'DELETE' });
+/** Cancel one title's rip while the job rips; the ripper stops or skips it and marks it cancelled. */
+export function cancelTrackRip(jobId: string, trackId: string): Promise<TrackView> {
+	return apiFetch<TrackView>(`/api/jobs/${jobId}/tracks/${trackId}/cancel-rip`, { method: 'POST' });
 }
 
-export function bulkDeleteJobs(params: { job_ids?: string[]; status?: string }): Promise<BulkDeleteJobsResponse> {
-	return apiFetch<BulkDeleteJobsResponse>('/api/jobs', {
+export function cancelJobTranscodes(id: string): Promise<JobView> {
+	return apiFetch<JobView>(`/api/jobs/${id}/cancel-transcodes`, { method: 'POST' });
+}
+
+// Library files are never removed.
+export function deleteJob(id: string, deleteRaw: boolean | null): Promise<void> {
+	return apiFetch<void>(`/api/jobs/${id}${rawQuery(deleteRaw)}`, { method: 'DELETE' });
+}
+
+export function bulkDeleteJobs(
+	params: { job_ids?: string[]; status?: string },
+	deleteRaw: boolean | null
+): Promise<BulkDeleteJobsResponse> {
+	return apiFetch<BulkDeleteJobsResponse>(`/api/jobs${rawQuery(deleteRaw)}`, {
 		method: 'DELETE',
 		body: JSON.stringify({ job_ids: params.job_ids ?? null, status: params.status ?? null })
 	});
@@ -122,6 +145,14 @@ export function patchJob(jobId: string, body: JobUpdateRequest): Promise<JobView
 export function clearTrackTitle(jobId: string, trackId: string): Promise<JobView> {
 	return patchJob(jobId, {
 		tracks: [{ track_id: trackId, year: null, imdb_id: null, poster_url: null, revert_fields: ['title', 'edition'] }]
+	});
+}
+
+// Revert the filename override on each track (hands the name back to the
+// template and the automatic sources), in one PATCH.
+export function clearFilenameOverrides(jobId: string, trackIds: string[]): Promise<JobView> {
+	return patchJob(jobId, {
+		tracks: trackIds.map((trackId) => ({ track_id: trackId, revert_fields: ['custom_filename'] }))
 	});
 }
 
@@ -183,7 +214,7 @@ const OPTIONAL_RESOLVE_KEYS = [
 // season/disc_number/disc_total are a classification like media_type on the
 // Backend, not part of the identity statement: omitted keeps whatever value
 // is already stored (a disc-hint source may have filled it before the
-// operator ever opened the identify dialog -- Review Focus 5), while an
+// operator ever edits the identity -- Review Focus 5), while an
 // explicit `null` is the operator clearing it. `!== undefined` is the only
 // way to tell "the caller didn't pass this" from "the caller passed null".
 function buildResolvePayload(body: ResolveJobBody): Record<string, unknown> {
@@ -205,43 +236,51 @@ export function triggerManual(body: ManualTriggerRequest): Promise<ManualTrigger
 	return post<ManualTriggerResponse>('/api/jobs/manual', body);
 }
 
-// v3 POST /api/jobs/{id}/transcode  body: ApplySessionRequest { session_id, overwrite }.
-// Applies a transcode session to the job; `overwrite` defaults to false.
+// v3 POST /api/jobs/{id}/transcode  body: ApplySessionRequest { session_id, overwrite, replace_job_ids }.
+// Applies a transcode session to the job; `overwrite` defaults to false. `replace_job_ids` names the
+// earlier rips of this disc whose output the apply replaces (needs overwrite); sent only when given.
 export function applySession(
 	jobId: string,
-	body: { session_id: string; overwrite?: boolean }
+	body: { session_id: string; overwrite?: boolean; replace_job_ids?: string[] }
 ): Promise<ApplySessionResponse> {
 	return post<ApplySessionResponse>(`/api/jobs/${jobId}/transcode`, {
 		session_id: body.session_id,
-		overwrite: body.overwrite ?? false
+		overwrite: body.overwrite ?? false,
+		...(body.replace_job_ids?.length ? { replace_job_ids: body.replace_job_ids } : {})
 	});
+}
+
+// v3 POST /api/jobs/{id}/transcode/{application_id}/cancel: withdraw a session parked on the job.
+// It ends cancelled; the server refuses (409) one that is no longer parked or already has tasks.
+export function withdrawParkedSession(jobId: string, applicationId: string): Promise<SessionApplicationView> {
+	return post<SessionApplicationView>(`/api/jobs/${jobId}/transcode/${applicationId}/cancel`);
 }
 
 // ---------------------------------------------------------------------------
 // Metadata search / lookup
 // ---------------------------------------------------------------------------
 
-export type MatchProvider = 'tmdb' | 'omdb' | 'tvmaze' | 'tvdb';
+/** Every metadata provider the backend has, in its order (see stores/metadata-providers). */
+export function fetchMetadataProviders(): Promise<ProviderView[]> {
+	return apiFetch<ProviderView[]>('/api/metadata/providers');
+}
 
+/** A title search; `provider` is a provider id from the provider list (else the Settings default). */
 export function searchMetadata(
 	query: string,
 	type?: 'movie' | 'tv',
-	provider?: MatchProvider,
-	year?: number | null
+	provider?: string,
+	page = 1
 ): Promise<MetadataSearchResponse> {
 	const params = new URLSearchParams({ title: query });
 	if (type) params.set('type', type);
 	if (provider) params.set('provider', provider);
-	if (year != null) params.set('year', String(year));
+	if (page > 1) params.set('page', String(page));
 	return apiFetch<MetadataSearchResponse>(`/api/metadata/search?${params}`);
 }
 
 // One title's full record for the match picker's detail pane (cached server side).
-export function fetchMatchDetails(
-	provider: MatchProvider,
-	type: 'movie' | 'tv',
-	id: string
-): Promise<MetadataSearchResponse> {
+export function fetchMatchDetails(provider: string, type: 'movie' | 'tv', id: string): Promise<MetadataSearchResponse> {
 	const params = new URLSearchParams({ provider, type, id });
 	return apiFetch<MetadataSearchResponse>(`/api/metadata/details?${params}`);
 }
@@ -263,7 +302,8 @@ export function searchMusicMetadata(
 		format?: string;
 		country?: string;
 		status?: string;
-	}
+	},
+	page = 1
 ): Promise<MetadataSearchResponse> {
 	const params = new URLSearchParams({ query });
 	if (opts?.artist) params.set('artist', opts.artist);
@@ -272,6 +312,7 @@ export function searchMusicMetadata(
 	if (opts?.format) params.set('format', opts.format);
 	if (opts?.country) params.set('country', opts.country);
 	if (opts?.status) params.set('status', opts.status);
+	if (page > 1) params.set('page', String(page));
 	return apiFetch<MetadataSearchResponse>(`/api/metadata/music/search?${params}`);
 }
 
@@ -283,7 +324,8 @@ export function fetchMusicDetail(releaseId: string): Promise<MetadataReleaseDeta
 // Naming (note the reshaped request/response contracts)
 // ---------------------------------------------------------------------------
 
-// v3 per-job naming preview: { job_output_dir, job_output_name, items[] }.
+// v3 per-job naming preview: { routed, job_output_dir, job_output_name, items[] };
+// routed is false (and items empty) while no session is routed to the job.
 export function fetchNamingPreview(jobId: string, sessionId?: string): Promise<JobNamingPreviewResponse> {
 	const qs = sessionId ? `?session_id=${encodeURIComponent(sessionId)}` : '';
 	return apiFetch<JobNamingPreviewResponse>(`/api/jobs/${jobId}/naming-preview${qs}`, {
@@ -326,16 +368,26 @@ export function fetchNamingVariables(): Promise<NamingVariablesResponse> {
 	return apiFetch<NamingVariablesResponse>('/api/naming/variables');
 }
 
+// Re-queue a failed staging copy with a fresh attempt budget.
+export function retryTrackStage(jobId: string, trackId: string): Promise<TrackStageView> {
+	return post<TrackStageView>(`/api/jobs/${jobId}/tracks/${trackId}/stage/retry`);
+}
+
 // on_previously_ripped: rip a ripped job's disc again. Starts a held copy of
 // the disc if one is waiting, otherwise lets the next insert through once.
 export function ripAgain(id: string): Promise<RipAgainResponse> {
 	return apiFetch<RipAgainResponse>(`/api/jobs/${id}/rip-again`, { method: 'POST' });
 }
 
-// Apply the identity suggestion identify held for review (the media type's
-// auto-apply switch is off). Answers like resolve; 409 when none is held.
-export function acceptIdentitySuggestion(jobId: string): Promise<ResolveResponse> {
-	return post<ResolveResponse>(`/api/jobs/${jobId}/identity/accept`);
+// Apply the match the identify report holds for review (the media type's
+// auto-apply switch is off), or one of its candidates (`alternative`, an index
+// into the report's `candidates`). Answers like resolve; 409 when none is held, 422 when a shortlist
+// gets no valid row, 502 when the provider cannot return the row again.
+export function acceptIdentitySuggestion(jobId: string, alternative?: number): Promise<ResolveResponse> {
+	return post<ResolveResponse>(
+		`/api/jobs/${jobId}/identity/accept`,
+		alternative === undefined ? undefined : ({ alternative } satisfies AcceptIdentityRequest)
+	);
 }
 
 // Timed review gate: operator Start for a disc held in awaiting_review.
@@ -348,4 +400,16 @@ export function startWaitingJob(id: string): Promise<JobView> {
 // countdown; paused=false resumes with a fresh countdown.
 export function pauseWaitingJob(id: string, paused = true): Promise<JobView> {
 	return apiFetch<JobView>(`/api/jobs/${id}/review-pause?paused=${paused}`, { method: 'POST' });
+}
+
+// Read the titles of a disc MakeMKV could not read again. 409 while a read is
+// already pending, 400 when the drive's last heartbeat has no disc ready.
+export function retryTitlesRead(id: string): Promise<JobView> {
+	return post<JobView>(`/api/jobs/${id}/titles/retry`);
+}
+
+// Rip a disc MakeMKV could not read whole with dd: as a data disc or as one
+// ISO image. Only for a disc held at the review gate.
+export function ripWholeDisc(id: string, copyAs: WholeDiscRipRequest['copy_as']): Promise<JobView> {
+	return post<JobView>(`/api/jobs/${id}/rip-whole-disc`, { copy_as: copyAs } satisfies WholeDiscRipRequest);
 }

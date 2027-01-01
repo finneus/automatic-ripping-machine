@@ -7,17 +7,14 @@ The bag holds four kinds of content, and this module gives each a home:
 - `identity` — what identification concluded: which provider, the external
   ids, the synopsis. Written at identify; never merged from raw payloads.
 - `music` — provider-shaped section with a real reader (the music naming tokens).
-- `identity_claims` — per-source identity proposals (arm_backend.identity).
+- `identity_claims` — per-source identity claims (arm_backend.identify.resolve).
 - `flags` — booleans that steer behaviour (`unidentified` parks placeholder
   rips at ripped_awaiting_identify; `dispatch_timeout` is diagnostic;
   `rerip_allowed` lets a ripped disc through the previously-ripped check once).
 - `previously_ripped` — the earlier rip a held disc matched (the review hold's
   reason; no countdown runs while it is set).
-- `identity_suggestion` — a confident match held for the operator to confirm (auto-apply
-  off; no countdown runs while it is set).
-- `identify_attempts` — on an automatic-match miss, each source the dispatcher
-  tried and its outcome (`{source, step, kind, outcome, detail}`, at most 20);
-  the review card says why the match missed. Dropped on a hit or a resolve.
+- `identify_report` — why the disc was identified as it was (arm_backend.identify.report); a work held for the
+  operator's confirmation runs no countdown.
 - `provider_raw` — everything a provider returned, keyed by provider name.
   Data for the raw viewer and future backfills, never read for behaviour.
   Rows migrated from the old top-level merge keep theirs under `"legacy"`.
@@ -31,35 +28,24 @@ once those rows are confirmed gone. The pending session lives in the
 from datetime import datetime
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+from arm_common.schemas.external_ids import ExternalIds
+from arm_common.schemas.identify import HoldReason, IdentifyReport
 from arm_common.schemas.identity import IdentityClaims
-from arm_common.schemas.ripper import ScanResult
-
-
-class ExternalIds(BaseModel):
-    model_config = ConfigDict(extra="allow")
-
-    imdb: str | None = None
-    tmdb: str | None = None
-    tvdb: str | None = None
-    tvmaze: str | None = None
-    anidb: str | None = None  # reserved
-    musicbrainz_release: str | None = None
-    # Whether `tmdb` names a movie or a TV show: TMDb numbers the two
-    # separately, so a movie's id must never be used as a show id (episode
-    # stage). None for ids stored before this field existed.
-    tmdb_kind: Literal["movie", "tv"] | None = None
+from arm_common.schemas.ripper import ScanFailure, ScanResult, stored_scan_failure
 
 
 class IdentityFacts(BaseModel):
     """What a person uses to tell titles apart: run, plot, rating, people.
-    Filled from a provider payload by `arm_backend.metadata.facts`; shown in
-    the match picker and snapshotted on the job when a match is used."""
+    Each provider client fills it from its own payload (shared parsers live in
+    `arm_backend.metadata.facts`); shown in the match picker and snapshotted on
+    the job when a match is used."""
 
     model_config = ConfigDict(extra="ignore")
 
     end_year: int | None = None
+    # Read the record's own `overview` instead; this copy is filled only when the job's snapshot is stored.
     overview: str | None = None
     rating: float | None = None  # 0-10
     rating_source: Literal["imdb", "tmdb", "tvmaze"] | None = None
@@ -78,12 +64,19 @@ class JobIdentity(BaseModel):
     model_config = ConfigDict(extra="allow")
 
     provider: str
-    external_ids: ExternalIds = Field(default_factory=ExternalIds)
+    external_ids: ExternalIds = Field(default_factory=dict)
     overview: str | None = None
     identified_at: datetime | None = None
     # Snapshot of the picked match's facts. Not refreshed; a later identify or accept replaces the whole identity.
     facts: IdentityFacts | None = None
     facts_fetched_at: datetime | None = None
+
+
+class GenreVote(BaseModel):
+    """A genre and the MusicBrainz votes it has."""
+
+    name: str
+    votes: int | None = None
 
 
 class MusicTrackMeta(BaseModel):
@@ -93,6 +86,8 @@ class MusicTrackMeta(BaseModel):
     position: int | None = None
     length_ms: int | None = None
     disc_number: int | None = None
+    # The track's genres, most votes first: its recording's votes and the album's, counted together.
+    genres: list[GenreVote] = Field(default_factory=list)
 
 
 class MusicMeta(BaseModel):
@@ -101,6 +96,8 @@ class MusicMeta(BaseModel):
     artist: str | None = None
     album: str | None = None
     tracks: list[MusicTrackMeta] = Field(default_factory=list)
+    # The release's genres, most votes first (MusicBrainz: the release's and its release group's).
+    genres: list[GenreVote] = Field(default_factory=list)
 
 
 class JobFlags(BaseModel):
@@ -114,6 +111,13 @@ class JobFlags(BaseModel):
     # A missed video disc parked under block_on_miss: it has no review
     # countdown and only the operator's Start releases it.
     blocked_miss: bool = False
+    # The operator set this job's "one version / every version" choice on the card, so a change of
+    # session no longer re-derives it from the session's default.
+    versions_overridden: bool = False
+    # A missed video disc stored with every film kept (`MissTitlesKept.ALL`):
+    # its ticks are every film-level title under the job's version policy,
+    # not the rip preset's rule.
+    keeps_every_title: bool = False
 
 
 class PreviouslyRipped(BaseModel):
@@ -125,26 +129,9 @@ class PreviouslyRipped(BaseModel):
     job_id: str
 
 
-class IdentitySuggestion(BaseModel):
-    """A confident online match identify did not apply because the media
-    type's "Apply confident matches" switch is off. The job keeps its miss title and the `unidentified` flag and
-    waits in AWAITING_REVIEW with no countdown until the operator accepts
-    it (POST /api/jobs/{id}/identity/accept) or identifies the disc another
-    way (any resolve clears this section)."""
-
-    model_config = ConfigDict(extra="allow")
-
-    provider: str
-    title: str
-    year: int | None = None
-    kind: Literal["movie", "tv", "music"]
-    poster_url: str | None = None
-    external_ids: ExternalIds = Field(default_factory=ExternalIds)
-    overview: str | None = None
-    # The provider's raw hit, so accepting re-applies exactly what identify
-    # would have applied (provider_raw, music section, disc number).
-    payload: dict[str, Any] = Field(default_factory=dict)
-    suggested_at: datetime
+# Identify-report hold reasons that hold the work itself for the operator to confirm, with no review countdown
+# (a held match with auto-apply off, several releases fitting a CD).
+CONFIRM_HOLD_REASONS = frozenset({HoldReason.AUTO_APPLY_OFF, HoldReason.AMBIGUOUS_TOC})
 
 
 class JobMetadata(BaseModel):
@@ -162,12 +149,32 @@ class JobMetadata(BaseModel):
     flags: JobFlags = Field(default_factory=JobFlags)
     # Set when on_previously_ripped=hold parked this job; names the earlier rip.
     previously_ripped: PreviouslyRipped | None = None
-    # Set when a media type's auto-apply switch held a confident match for
-    # the operator to confirm; no countdown runs while it is set.
-    identity_suggestion: IdentitySuggestion | None = None
-    # Set on an automatic-match miss: what the dispatcher tried and how each
-    # attempt ended (arm_backend.metadata.dispatcher.last_attempts).
-    identify_attempts: list[dict[str, Any]] | None = None
+    # Why MakeMKV could not read a Blu-ray whose card was posted from the
+    # playlist structure (arm_common.disc_titles.MAKEMKV_FAILURE_KEY). Set by
+    # the titles report; absent while the read is pending and once MakeMKV's
+    # titles are in. The card offers the retry, whole-disc and eject outcomes
+    # while it is set.
+    makemkv_failure: ScanFailure | None = None
+
+    @field_validator("makemkv_failure", mode="before")
+    @classmethod
+    def _typed_failure(cls, stored: object) -> ScanFailure | None:
+        """A failure stored as its text alone (before it was typed) reads as a MakeMKV error."""
+        return stored_scan_failure(stored)
+
+    # A CD named with a default artist or album: for each album folder it was
+    # applied under, the numbered one it claimed (0 = the plain folder,
+    # n = "<folder> (n)"), so later sessions and retries for that folder land
+    # in the same one and a renamed folder is numbered afresh.
+    default_album_indexes: dict[str, int] = Field(default_factory=dict)
+    # Why the disc was identified as it was (arm_backend.identify.report).
+    identify_report: IdentifyReport | None = None
+    # The ISO file name (without `.iso`) identify read the disc texts with; None for a physical drive. Re-reads of
+    # the stored scan (placement, re-identify) use it.
+    identify_source_name: str | None = None
+    # The shortest title a DVD/BD rip writes, recorded at Start: the routed session's minimum, never below the scan's.
+    # A title shorter than it is not ripped. None before Start and for a rip that reads no titles.
+    rip_min_length_seconds: int | None = None
     provider_raw: dict[str, dict[str, Any]] = Field(default_factory=dict)
 
 
@@ -212,32 +219,20 @@ def previously_ripped_job_id(metadata_json: dict[str, Any] | None) -> str | None
     return None
 
 
-def identity_suggestion_of(metadata_json: dict[str, Any] | None) -> IdentitySuggestion | None:
-    """The confident match a held job is waiting for the operator to
-    confirm (see IdentitySuggestion), or None when absent or malformed."""
-    section = (metadata_json or {}).get("identity_suggestion")
-    if not isinstance(section, dict):
-        return None
-    try:
-        return IdentitySuggestion.model_validate(section)
-    except ValidationError:
-        return None
+def awaits_confirmation(metadata_json: dict[str, Any] | None) -> bool:
+    """Whether the stored identify report holds the work for the operator to confirm (see CONFIRM_HOLD_REASONS)."""
+    report = (metadata_json or {}).get("identify_report")
+    reasons = report.get("hold_reasons") if isinstance(report, dict) else None
+    return isinstance(reasons, list) and not CONFIRM_HOLD_REASONS.isdisjoint(reasons)
 
 
 def no_countdown_reason(metadata_json: dict[str, Any] | None) -> str | None:
     """Why a held job waits with no review countdown, or None when it has one:
-    a previously-ripped hold, a held suggestion, or a blocked miss."""
+    a previously-ripped hold, a work held for confirmation, or a blocked miss."""
     if previously_ripped_job_id(metadata_json) is not None:
         return "this disc was ripped before"
-    if identity_suggestion_of(metadata_json) is not None:
+    if awaits_confirmation(metadata_json):
         return "this disc is waiting for you to confirm its identity"
     if flag_is_set(metadata_json, "blocked_miss"):
         return "this disc is waiting for you to start it"
     return None
-
-
-def without_identity_suggestion(metadata_json: dict[str, Any] | None) -> dict[str, Any]:
-    """A copy of the bag with the suggestion section removed."""
-    md = dict(metadata_json or {})
-    md.pop("identity_suggestion", None)
-    return md

@@ -29,31 +29,42 @@ import pytest
 
 from arm_backend.config import Settings
 from arm_backend.gpu_claim import GpuAssignment
+from arm_backend.live_slots import claims_per_gpu
+from arm_backend.transcode_queue import live_slots
 from arm_backend.transcode_dispatcher import (
     TranscodeDispatcher,
+    active_handbrake_schema,
     gpu_awaiting_probe,
     set_active_dispatcher,
 )
 from arm_backend.ws import WSHub
 from arm_common import (
+    Config,
     DiscType,
     Job,
     JobStatus,
     Track,
     TrackKind,
     Gpu,
-    GpuStatus,
     GpuVendor,
     Session,
     SessionApplication,
     SessionApplicationStatus,
     TranscodePreset,
+    TranscodePool,
     TranscodeTask,
     TranscodeTaskStatus,
 )
-from arm_common.enums import ContainerFormat, MediaType, TranscodeTool
+from arm_common.enums import ContainerFormat, MediaType, TenBitBehaviour, TranscodeTool
+from arm_common.handbrake_schema.family_bases import STOCK_GPU_BASES
 from tests._fakes import FakeSession
 from tests._logs import LineCapture
+from tests._staged_sources import staged_by_default
+
+
+@pytest.fixture(autouse=True)
+def _staged_sources(monkeypatch: pytest.MonkeyPatch) -> None:
+    staged_by_default(monkeypatch)
 
 
 def _settings(**overrides: Any) -> Settings:
@@ -92,7 +103,7 @@ def _db_factory(db: FakeSession) -> Any:
 def _build_db(
     *,
     encoder: str = "any_h265",
-    gpus: list[tuple[GpuVendor, GpuStatus, list[str], str | None]] | None = None,
+    gpus: list[tuple[GpuVendor, list[str], str | None]] | None = None,
 ) -> FakeSession:
     """Stand up a FakeSession with one queued task, one session pointing at
     a TranscodePreset with the given catalog encoder, plus the supplied
@@ -144,18 +155,31 @@ def _build_db(
         )
     ]
     db.rows["gpus"] = []
-    for i, (vendor, status, kinds, claimed_by) in enumerate(gpus or []):
+    for i, (vendor, kinds, claimed_by) in enumerate(gpus or []):
         db.rows["gpus"].append(
             Gpu(
                 id=f"gpu_{i}",
                 vendor=vendor,
                 device_path=f"/dev/dri/renderD{128 + i}" if vendor != GpuVendor.NVENC else f"nvidia://{i}",
                 encoder_kinds=kinds,
-                status=status,
-                claimed_by_task_id=claimed_by,
                 probed_at=datetime.now(UTC),
             )
         )
+        if claimed_by is not None:
+            # Another task already holds this device.
+            db.rows["transcode_tasks"].append(
+                TranscodeTask(
+                    id=claimed_by,
+                    session_application_id="sap_x",
+                    source_track_id="trk_other",
+                    status=TranscodeTaskStatus.IN_PROGRESS,
+                    attempts=1,
+                    progress_pct=10,
+                    output_path=f"{claimed_by}.mkv",
+                    gpu_id=f"gpu_{i}",
+                    pool=TranscodePool.GPU,
+                )
+            )
     return db
 
 
@@ -174,7 +198,8 @@ async def _claim(db: FakeSession, disp: TranscodeDispatcher | None = None) -> An
     disp = disp or TranscodeDispatcher(_settings(), _db_factory(db), MagicMock(), WSHub())
     task = db.rows["transcode_tasks"][0]
     preset = db.rows["transcode_presets"][0]
-    return await disp._claim_gpu_for_task(db, task, preset)
+    live_claims = claims_per_gpu(await live_slots(db))  # type: ignore[arg-type]
+    return await disp._claim_gpu_for_task(db, task, preset, live_claims=live_claims)
 
 
 # --- CPU-only host (no gpus rows) ---------------------------------------------
@@ -194,13 +219,42 @@ async def test_no_gpus_on_host_spawns_cpu(encoder: str) -> None:
     assert kwargs["log_config"] == {"type": "json-file", "config": {"max-size": "10m", "max-file": "3"}}
 
 
+async def test_a_cpu_fallback_spawn_records_its_encoder_and_reason() -> None:
+    db = _build_db(encoder="any_h265", gpus=[])
+    disp = TranscodeDispatcher(_settings(), _db_factory(db), MagicMock(), WSHub())
+    await disp.spawn_pending(db)
+    task = db.rows["transcode_tasks"][0]
+    assert (task.encoder, task.encoder_device, task.cpu_fallback_reason) == ("cpu_h265", None, "no GPU is enabled")
+
+
+async def test_a_gpu_spawn_records_its_encoder_and_device() -> None:
+    db = _build_db(encoder="any_h265", gpus=[(GpuVendor.VAAPI, ["h264", "h265"], None)])
+    disp = TranscodeDispatcher(_settings(), _db_factory(db), MagicMock(), WSHub())
+    await disp.spawn_pending(db)
+    task = db.rows["transcode_tasks"][0]
+    assert (task.encoder, task.encoder_device, task.cpu_fallback_reason) == (
+        "vaapi_h265",
+        "/dev/dri/renderD128",
+        None,
+    )
+
+
+@pytest.mark.parametrize("encoder", ["cpu_h265", "preset"])
+async def test_a_cpu_profile_spawn_records_no_fallback(encoder: str) -> None:
+    db = _build_db(encoder=encoder, gpus=[(GpuVendor.VAAPI, ["h264", "h265"], None)])
+    disp = TranscodeDispatcher(_settings(), _db_factory(db), MagicMock(), WSHub())
+    await disp.spawn_pending(db)
+    task = db.rows["transcode_tasks"][0]
+    assert (task.encoder, task.encoder_device, task.cpu_fallback_reason) == (encoder, None, None)
+
+
 # --- CPU encoder ----------------------------------------------------------------
 
 
 async def test_cpu_encoder_with_available_gpu_spawns_cpu() -> None:
     db = _build_db(
         encoder="cpu_h265",
-        gpus=[(GpuVendor.VAAPI, GpuStatus.AVAILABLE, ["h264", "h265"], None)],
+        gpus=[(GpuVendor.VAAPI, ["h264", "h265"], None)],
     )
     docker = MagicMock()
     disp = TranscodeDispatcher(_settings(), _db_factory(db), docker, WSHub())
@@ -208,8 +262,7 @@ async def test_cpu_encoder_with_available_gpu_spawns_cpu() -> None:
     kwargs = docker.containers.run.call_args.kwargs
     assert "ARM_GPU_VENDOR" not in kwargs["environment"]
     # GPU was untouched.
-    assert db.rows["gpus"][0].status == GpuStatus.AVAILABLE
-    assert db.rows["gpus"][0].claimed_by_task_id is None
+    assert db.rows["transcode_tasks"][0].gpu_id is None
 
 
 # --- VAAPI / QSV: devices= injection -----------------------------------------
@@ -218,7 +271,7 @@ async def test_cpu_encoder_with_available_gpu_spawns_cpu() -> None:
 async def test_vaapi_available_claims_gpu_and_injects_devices() -> None:
     db = _build_db(
         encoder="any_h265",
-        gpus=[(GpuVendor.VAAPI, GpuStatus.AVAILABLE, ["h264", "h265"], None)],
+        gpus=[(GpuVendor.VAAPI, ["h264", "h265"], None)],
     )
     docker = MagicMock()
     disp = TranscodeDispatcher(_settings(), _db_factory(db), docker, WSHub())
@@ -232,14 +285,13 @@ async def test_vaapi_available_claims_gpu_and_injects_devices() -> None:
     # gid from the mounted render node itself (derivation is the default).
     assert "RENDER_GID" not in kwargs["environment"]
     # GPU is claimed.
-    assert db.rows["gpus"][0].status == GpuStatus.BUSY
-    assert db.rows["gpus"][0].claimed_by_task_id == "txt_1"
+    assert db.rows["transcode_tasks"][0].gpu_id == "gpu_0"
 
 
 async def test_qsv_available_uses_devices_injection() -> None:
     db = _build_db(
         encoder="any_h265",
-        gpus=[(GpuVendor.QSV, GpuStatus.AVAILABLE, ["h264", "h265"], None)],
+        gpus=[(GpuVendor.QSV, ["h264", "h265"], None)],
     )
     docker = MagicMock()
     disp = TranscodeDispatcher(_settings(), _db_factory(db), docker, WSHub())
@@ -255,7 +307,7 @@ async def test_render_gid_passed_as_env_for_qsv() -> None:
     the mounted node."""
     db = _build_db(
         encoder="any_h265",
-        gpus=[(GpuVendor.QSV, GpuStatus.AVAILABLE, ["h264", "h265"], None)],
+        gpus=[(GpuVendor.QSV, ["h264", "h265"], None)],
     )
     docker = MagicMock()
     disp = TranscodeDispatcher(_settings(ARM_RENDER_GID="110"), _db_factory(db), docker, WSHub())
@@ -267,7 +319,7 @@ async def test_render_gid_passed_as_env_for_qsv() -> None:
 
 def test_spawn_with_a_gpu_but_no_encoder_sets_no_codec_or_encoder_env() -> None:
     """A claimed GPU with no resolved encoder still gets its vendor, device and run kwargs, but no codec."""
-    db = _build_db(gpus=[(GpuVendor.VAAPI, GpuStatus.AVAILABLE, ["h264", "h265"], None)])
+    db = _build_db(gpus=[(GpuVendor.VAAPI, ["h264", "h265"], None)])
     docker = MagicMock()
     disp = TranscodeDispatcher(_settings(), _db_factory(db), docker, WSHub())
     gpu = db.rows["gpus"][0]
@@ -288,7 +340,7 @@ def test_spawn_with_a_gpu_but_no_encoder_sets_no_codec_or_encoder_env() -> None:
 async def test_nvenc_available_uses_runtime_and_device_requests() -> None:
     db = _build_db(
         encoder="any_h265",
-        gpus=[(GpuVendor.NVENC, GpuStatus.AVAILABLE, ["h264", "h265"], None)],
+        gpus=[(GpuVendor.NVENC, ["h264", "h265"], None)],
     )
     docker = MagicMock()
     disp = TranscodeDispatcher(_settings(), _db_factory(db), docker, WSHub())
@@ -314,7 +366,7 @@ async def test_nvenc_available_uses_runtime_and_device_requests() -> None:
 async def test_any_encoder_with_busy_gpu_leaves_task_queued() -> None:
     db = _build_db(
         encoder="any_h265",
-        gpus=[(GpuVendor.VAAPI, GpuStatus.BUSY, ["h264", "h265"], "other-task")],
+        gpus=[(GpuVendor.VAAPI, ["h264", "h265"], "other-task")],
     )
     docker = MagicMock()
     disp = TranscodeDispatcher(_settings(), _db_factory(db), docker, WSHub())
@@ -330,7 +382,7 @@ async def test_any_encoder_no_codec_match_falls_back_to_cpu() -> None:
     not queue: no GPU on the host has this codec."""
     db = _build_db(
         encoder="any_h265",
-        gpus=[(GpuVendor.VAAPI, GpuStatus.AVAILABLE, ["h264"], None)],
+        gpus=[(GpuVendor.VAAPI, ["h264"], None)],
     )
     docker = MagicMock()
     disp = TranscodeDispatcher(_settings(), _db_factory(db), docker, WSHub())
@@ -339,7 +391,7 @@ async def test_any_encoder_no_codec_match_falls_back_to_cpu() -> None:
     kwargs = docker.containers.run.call_args.kwargs
     assert "ARM_GPU_VENDOR" not in kwargs["environment"]
     # The GPU should NOT have been claimed.
-    assert db.rows["gpus"][0].status == GpuStatus.AVAILABLE
+    assert db.rows["transcode_tasks"][0].gpu_id is None
 
 
 # --- Vendor encoder: busy GPU → queue ---------------------------------------
@@ -348,7 +400,7 @@ async def test_any_encoder_no_codec_match_falls_back_to_cpu() -> None:
 async def test_vendor_encoder_with_busy_gpu_leaves_task_queued() -> None:
     db = _build_db(
         encoder="qsv_h265",
-        gpus=[(GpuVendor.QSV, GpuStatus.BUSY, ["h264", "h265"], "other-task")],
+        gpus=[(GpuVendor.QSV, ["h264", "h265"], "other-task")],
     )
     docker = MagicMock()
     disp = TranscodeDispatcher(_settings(), _db_factory(db), docker, WSHub())
@@ -364,7 +416,7 @@ async def test_vendor_encoder_with_busy_gpu_leaves_task_queued() -> None:
 async def test_stale_claim_sweep_releases_gpu() -> None:
     db = _build_db(
         encoder="any_h265",
-        gpus=[(GpuVendor.VAAPI, GpuStatus.BUSY, ["h264", "h265"], "txt_stale")],
+        gpus=[(GpuVendor.VAAPI, ["h264", "h265"], None)],
     )
     # Replace the queued task with a stale in-progress one held by the GPU.
     db.rows["transcode_tasks"] = [
@@ -378,15 +430,15 @@ async def test_stale_claim_sweep_releases_gpu() -> None:
             claimed_by="dead-host",
             claim_heartbeat_at=datetime.now(UTC) - timedelta(seconds=300),
             output_path="x.mkv",
+            gpu_id="gpu_0",
+            pool=TranscodePool.GPU,
         )
     ]
     disp = TranscodeDispatcher(_settings(), _db_factory(db), MagicMock(), WSHub())
     touched = await disp.sweeps.sweep_stale_claims(db)
     assert touched == 1
-    # GPU is released back to AVAILABLE.
-    gpu = db.rows["gpus"][0]
-    assert gpu.status == GpuStatus.AVAILABLE
-    assert gpu.claimed_by_task_id is None
+    # The task no longer holds the device.
+    assert db.rows["transcode_tasks"][0].gpu_id is None
     # Task reverted to queued (attempts=1 < MAX_ATTEMPTS=3 so it's not hard-failed).
     assert db.rows["transcode_tasks"][0].status == TranscodeTaskStatus.QUEUED
 
@@ -397,7 +449,7 @@ async def test_stale_claim_sweep_releases_gpu() -> None:
 async def test_spawn_failure_releases_gpu_claim() -> None:
     db = _build_db(
         encoder="any_h265",
-        gpus=[(GpuVendor.VAAPI, GpuStatus.AVAILABLE, ["h264", "h265"], None)],
+        gpus=[(GpuVendor.VAAPI, ["h264", "h265"], None)],
     )
     docker = MagicMock()
     docker.containers.run.side_effect = RuntimeError("docker daemon unhappy")
@@ -405,32 +457,31 @@ async def test_spawn_failure_releases_gpu_claim() -> None:
     spawned = await disp.spawn_pending(db)
     assert spawned == 0
     # GPU claim was rolled back so the next dispatch tick can retry.
-    assert db.rows["gpus"][0].status == GpuStatus.AVAILABLE
-    assert db.rows["gpus"][0].claimed_by_task_id is None
+    assert db.rows["transcode_tasks"][0].gpu_id is None
 
 
 async def test_uncommitted_claim_is_marked_in_process_until_commit() -> None:
-    db = _build_db(encoder="any_h265", gpus=[(GpuVendor.VAAPI, GpuStatus.AVAILABLE, ["h265"], None)])
+    db = _build_db(encoder="any_h265", gpus=[(GpuVendor.VAAPI, ["h265"], None)])
     docker = MagicMock()
     disp = TranscodeDispatcher(_settings(), _db_factory(db), docker, WSHub())
-    during_spawn: list[set[str]] = []
-    docker.containers.run.side_effect = lambda **_kw: during_spawn.append(set(disp.claimed_gpu_ids))
+    during_spawn: list[dict[str, int]] = []
+    docker.containers.run.side_effect = lambda **_kw: during_spawn.append(dict(disp.pending_gpu_claims))
     assert await disp.spawn_pending(db) == 1
-    assert during_spawn == [{"gpu_0"}]  # visible while the spawn runs, before the commit
-    assert disp.claimed_gpu_ids == set()  # released once committed
+    assert during_spawn == [{"gpu_0": 1}]  # visible while the spawn runs, before the commit
+    assert not disp.pending_gpu_claims  # released once committed
 
 
 async def test_uncommitted_claim_marker_released_after_spawn_failure() -> None:
-    db = _build_db(encoder="any_h265", gpus=[(GpuVendor.VAAPI, GpuStatus.AVAILABLE, ["h265"], None)])
+    db = _build_db(encoder="any_h265", gpus=[(GpuVendor.VAAPI, ["h265"], None)])
     docker = MagicMock()
     docker.containers.run.side_effect = RuntimeError("docker daemon unhappy")
     disp = TranscodeDispatcher(_settings(), _db_factory(db), docker, WSHub())
     assert await disp.spawn_pending(db) == 0
-    assert disp.claimed_gpu_ids == set()
+    assert not disp.pending_gpu_claims
 
 
 async def test_uncommitted_claim_marker_released_when_the_release_commit_fails() -> None:
-    db = _build_db(encoder="any_h265", gpus=[(GpuVendor.VAAPI, GpuStatus.AVAILABLE, ["h265"], None)])
+    db = _build_db(encoder="any_h265", gpus=[(GpuVendor.VAAPI, ["h265"], None)])
     docker = MagicMock()
 
     def _spawn_then_break_commits(**_kw: Any) -> None:
@@ -441,14 +492,14 @@ async def test_uncommitted_claim_marker_released_when_the_release_commit_fails()
     disp = TranscodeDispatcher(_settings(), _db_factory(db), docker, WSHub())
     with pytest.raises(RuntimeError, match="db gone"):
         await disp.spawn_pending(db)
-    assert disp.claimed_gpu_ids == set()
+    assert not disp.pending_gpu_claims
 
 
 async def test_cpu_spawn_leaves_no_claim_marker() -> None:
     db = _build_db(encoder="cpu_h265", gpus=[])
     disp = TranscodeDispatcher(_settings(), _db_factory(db), MagicMock(), WSHub())
     assert await disp.spawn_pending(db) == 1
-    assert disp.claimed_gpu_ids == set()
+    assert not disp.pending_gpu_claims
 
 
 # --- enabled switch + deterministic vendor ordering ---------------------------
@@ -457,7 +508,7 @@ async def test_cpu_spawn_leaves_no_claim_marker() -> None:
 async def test_disabled_gpu_is_never_claimed() -> None:
     db = _build_db(
         encoder="any_h265",
-        gpus=[(GpuVendor.QSV, GpuStatus.AVAILABLE, ["h264", "h265"], None)],
+        gpus=[(GpuVendor.QSV, ["h264", "h265"], None)],
     )
     db.rows["gpus"][0].enabled = False
     docker = MagicMock()
@@ -467,8 +518,7 @@ async def test_disabled_gpu_is_never_claimed() -> None:
     assert spawned == 1
     kwargs = docker.containers.run.call_args.kwargs
     assert "ARM_GPU_VENDOR" not in kwargs["environment"]
-    assert db.rows["gpus"][0].status == GpuStatus.AVAILABLE
-    assert db.rows["gpus"][0].claimed_by_task_id is None
+    assert db.rows["transcode_tasks"][0].gpu_id is None
 
 
 async def test_claim_prefers_vendor_order_not_row_order() -> None:
@@ -476,8 +526,8 @@ async def test_claim_prefers_vendor_order_not_row_order() -> None:
     db = _build_db(
         encoder="any_h265",
         gpus=[
-            (GpuVendor.VAAPI, GpuStatus.AVAILABLE, ["h264", "h265"], None),
-            (GpuVendor.QSV, GpuStatus.AVAILABLE, ["h264", "h265"], None),
+            (GpuVendor.VAAPI, ["h264", "h265"], None),
+            (GpuVendor.QSV, ["h264", "h265"], None),
         ],
     )
     docker = MagicMock()
@@ -485,7 +535,7 @@ async def test_claim_prefers_vendor_order_not_row_order() -> None:
     await disp.spawn_pending(db)
     kwargs = docker.containers.run.call_args.kwargs
     assert kwargs["environment"]["ARM_GPU_VENDOR"] == "qsv"
-    claimed = [g for g in db.rows["gpus"] if g.claimed_by_task_id == "txt_1"]
+    claimed = [g for g in db.rows["gpus"] if g.id == db.rows["transcode_tasks"][0].gpu_id]
     assert len(claimed) == 1 and claimed[0].vendor == GpuVendor.QSV
 
 
@@ -493,8 +543,8 @@ async def test_disabled_preferred_vendor_falls_through_to_next() -> None:
     db = _build_db(
         encoder="any_h265",
         gpus=[
-            (GpuVendor.NVENC, GpuStatus.AVAILABLE, ["h264", "h265"], None),
-            (GpuVendor.VAAPI, GpuStatus.AVAILABLE, ["h264", "h265"], None),
+            (GpuVendor.NVENC, ["h264", "h265"], None),
+            (GpuVendor.VAAPI, ["h264", "h265"], None),
         ],
     )
     db.rows["gpus"][0].enabled = False  # nvenc disabled by the operator
@@ -515,8 +565,8 @@ async def test_pinned_encoder_queues_on_busy_device_never_other_vendor() -> None
     db = _build_db(
         encoder="qsv_h265",
         gpus=[
-            (GpuVendor.VAAPI, GpuStatus.AVAILABLE, [], None),
-            (GpuVendor.QSV, GpuStatus.BUSY, ["h265"], "other-task"),
+            (GpuVendor.VAAPI, [], None),
+            (GpuVendor.QSV, ["h265"], "other-task"),
         ],
     )
     assignment = await _claim(db)
@@ -527,8 +577,7 @@ async def test_pinned_encoder_queues_on_busy_device_never_other_vendor() -> None
     disp = TranscodeDispatcher(_settings(), _db_factory(db), docker, WSHub())
     assert await disp.spawn_pending(db) == 0
     docker.containers.run.assert_not_called()
-    assert db.rows["gpus"][0].status == GpuStatus.AVAILABLE
-    assert db.rows["gpus"][0].claimed_by_task_id is None
+    assert db.rows["transcode_tasks"][0].gpu_id is None
     assert db.rows["transcode_tasks"][0].status == TranscodeTaskStatus.QUEUED
 
 
@@ -536,24 +585,23 @@ async def test_any_encoder_skips_device_without_verified_codec() -> None:
     db = _build_db(
         encoder="any_h265",
         gpus=[
-            (GpuVendor.NVENC, GpuStatus.AVAILABLE, ["h264"], None),
-            (GpuVendor.QSV, GpuStatus.AVAILABLE, ["h265"], None),
+            (GpuVendor.NVENC, ["h264"], None),
+            (GpuVendor.QSV, ["h265"], None),
         ],
     )
     assignment = await _claim(db)
     assert assignment.action == "spawn"
     assert assignment.gpu is not None and assignment.gpu.vendor == GpuVendor.QSV
     assert assignment.encoder.id == "qsv_h265"
-    assert db.rows["gpus"][1].claimed_by_task_id == "txt_1"
-    assert db.rows["gpus"][0].claimed_by_task_id is None
+    assert db.rows["transcode_tasks"][0].gpu_id == "gpu_1"
 
 
 async def test_any_encoder_prefers_vendor_rank() -> None:
     db = _build_db(
         encoder="any_h265",
         gpus=[
-            (GpuVendor.QSV, GpuStatus.AVAILABLE, ["h265"], None),
-            (GpuVendor.NVENC, GpuStatus.AVAILABLE, ["h265"], None),
+            (GpuVendor.QSV, ["h265"], None),
+            (GpuVendor.NVENC, ["h265"], None),
         ],
     )
     assignment = await _claim(db)
@@ -567,27 +615,27 @@ async def test_any_webm_encoder_skips_vaapi_devices() -> None:
     db = _build_db(
         encoder="any_av1",
         gpus=[
-            (GpuVendor.VAAPI, GpuStatus.AVAILABLE, ["av1"], None),
-            (GpuVendor.QSV, GpuStatus.AVAILABLE, ["av1"], None),
+            (GpuVendor.VAAPI, ["av1"], None),
+            (GpuVendor.QSV, ["av1"], None),
         ],
     )
     db.rows["transcode_presets"][0].container = ContainerFormat.WEBM
     assignment = await _claim(db)
     assert assignment.gpu is not None and assignment.gpu.vendor == GpuVendor.QSV
 
-    db = _build_db(encoder="any_av1", gpus=[(GpuVendor.VAAPI, GpuStatus.AVAILABLE, ["av1"], None)])
+    db = _build_db(encoder="any_av1", gpus=[(GpuVendor.VAAPI, ["av1"], None)])
     db.rows["transcode_presets"][0].container = ContainerFormat.WEBM
     assignment = await _claim(db)
     assert assignment.action == "spawn" and assignment.gpu is None and assignment.encoder.id == "cpu_av1"
 
 
 async def test_saved_vaapi_webm_preset_fails_with_a_fixable_reason() -> None:
-    db = _build_db(encoder="vaapi_av1", gpus=[(GpuVendor.VAAPI, GpuStatus.AVAILABLE, ["av1"], None)])
+    db = _build_db(encoder="vaapi_av1", gpus=[(GpuVendor.VAAPI, ["av1"], None)])
     db.rows["transcode_presets"][0].container = ContainerFormat.WEBM
     assignment = await _claim(db)
     assert assignment.action == "fail"
     assert assignment.reason == "encoder vaapi_av1 cannot write webm; edit the preset to use mkv or mp4"
-    assert db.rows["gpus"][0].claimed_by_task_id is None
+    assert db.rows["transcode_tasks"][0].gpu_id is None
 
 
 def _never_probed_db(encoder: str) -> FakeSession:
@@ -595,8 +643,8 @@ def _never_probed_db(encoder: str) -> FakeSession:
     db = _build_db(
         encoder=encoder,
         gpus=[
-            (GpuVendor.QSV, GpuStatus.AVAILABLE, [], None),
-            (GpuVendor.VAAPI, GpuStatus.AVAILABLE, [], None),
+            (GpuVendor.QSV, [], None),
+            (GpuVendor.VAAPI, [], None),
         ],
     )
     for gpu in db.rows["gpus"]:
@@ -611,7 +659,7 @@ async def test_any_encoder_never_probed_and_not_awaiting_a_probe_falls_back_to_c
     assert assignment.action == "spawn"
     assert assignment.gpu is None
     assert assignment.encoder.id == "cpu_h265"
-    assert all(g.status == GpuStatus.AVAILABLE for g in db.rows["gpus"])
+    assert all(t.gpu_id is None for t in db.rows["transcode_tasks"])
 
 
 @pytest.mark.parametrize("state", ["pending", "probing", "listing"])
@@ -629,7 +677,7 @@ async def test_any_encoder_never_probed_and_awaiting_a_probe_queues(state: str) 
     assert assignment.gpu is None
     assert assignment.encoder.id == "any_h265"
     assert assignment.reason == "waiting for GPU probe"
-    assert all(g.status == GpuStatus.AVAILABLE for g in db.rows["gpus"])
+    assert all(t.gpu_id is None for t in db.rows["transcode_tasks"])
 
 
 async def test_awaiting_probe_on_a_disabled_row_does_not_hold_work() -> None:
@@ -644,7 +692,7 @@ async def test_awaiting_probe_on_a_disabled_row_does_not_hold_work() -> None:
 async def test_reprobe_of_an_already_probed_row_is_not_awaiting() -> None:
     # A row that was probed and verified nothing for this codec is decided:
     # re-probing it does not hold work that would otherwise run on the CPU.
-    db = _build_db(encoder="any_h265", gpus=[(GpuVendor.QSV, GpuStatus.AVAILABLE, ["h264"], None)])
+    db = _build_db(encoder="any_h265", gpus=[(GpuVendor.QSV, ["h264"], None)])
     disp = TranscodeDispatcher(_settings(), _db_factory(db), MagicMock(), WSHub())
     disp.probing_gpu_ids.add("gpu_0")
     assignment = await _claim(db, disp)
@@ -673,7 +721,10 @@ async def test_pinned_encoder_never_probed_and_not_awaiting_a_probe_fails() -> N
     db = _never_probed_db("qsv_h265")
     assignment = await _claim(db)
     assert assignment.action == "fail"
-    assert assignment.reason == "no enabled device has verified qsv_h265; re-probe or enable it in Settings > GPUs"
+    assert (
+        assignment.reason
+        == "no enabled device has verified qsv_h265; re-probe or enable it in Settings > Transcoding > Transcode GPUs"
+    )
 
 
 def test_gpu_awaiting_probe_reads_the_active_dispatcher() -> None:
@@ -688,6 +739,24 @@ def test_gpu_awaiting_probe_reads_the_active_dispatcher() -> None:
     finally:
         set_active_dispatcher(None)
     assert gpu_awaiting_probe(gpu) is False
+
+
+def test_active_handbrake_schema_reads_the_active_dispatcher() -> None:
+    from arm_backend.handbrake_schema_store import SchemaStore
+    from tests._hb_schema import fixture_schema
+
+    db = _build_db()
+    store = SchemaStore()
+    disp = TranscodeDispatcher(_settings(), _db_factory(db), MagicMock(), WSHub(), schema_store=store)
+    assert active_handbrake_schema() is None  # no running dispatcher
+    set_active_dispatcher(disp)
+    try:
+        assert active_handbrake_schema() is None  # nothing loaded yet
+        store.replace(fixture_schema())
+        assert active_handbrake_schema() is fixture_schema()
+    finally:
+        set_active_dispatcher(None)
+    assert active_handbrake_schema() is None
 
 
 async def test_spawn_pending_keeps_a_task_queued_while_its_device_awaits_a_probe(job_log: LineCapture) -> None:
@@ -706,8 +775,8 @@ async def test_any_encoder_all_eligible_busy_queues() -> None:
     db = _build_db(
         encoder="any_h265",
         gpus=[
-            (GpuVendor.QSV, GpuStatus.BUSY, ["h265"], "t_a"),
-            (GpuVendor.NVENC, GpuStatus.BUSY, ["h265"], "t_b"),
+            (GpuVendor.QSV, ["h265"], "t_a"),
+            (GpuVendor.NVENC, ["h265"], "t_b"),
         ],
     )
     assignment = await _claim(db)
@@ -719,8 +788,8 @@ async def test_vaapi_encoder_claims_eligible_vaapi_row() -> None:
     db = _build_db(
         encoder="vaapi_h265",
         gpus=[
-            (GpuVendor.NVENC, GpuStatus.AVAILABLE, ["h265"], None),
-            (GpuVendor.VAAPI, GpuStatus.AVAILABLE, ["h265"], None),
+            (GpuVendor.NVENC, ["h265"], None),
+            (GpuVendor.VAAPI, ["h265"], None),
         ],
     )
     assignment = await _claim(db)
@@ -732,12 +801,15 @@ async def test_vaapi_encoder_claims_eligible_vaapi_row() -> None:
 async def test_pinned_encoder_without_eligible_device_fails() -> None:
     db = _build_db(
         encoder="qsv_h265",
-        gpus=[(GpuVendor.QSV, GpuStatus.AVAILABLE, ["h264"], None)],
+        gpus=[(GpuVendor.QSV, ["h264"], None)],
     )
     assignment = await _claim(db)
     assert assignment.action == "fail"
     assert assignment.gpu is None
-    assert assignment.reason == "no enabled device has verified qsv_h265; re-probe or enable it in Settings > GPUs"
+    assert (
+        assignment.reason
+        == "no enabled device has verified qsv_h265; re-probe or enable it in Settings > Transcoding > Transcode GPUs"
+    )
 
 
 async def test_spawn_pending_fails_task_when_pinned_encoder_vanished() -> None:
@@ -749,7 +821,10 @@ async def test_spawn_pending_fails_task_when_pinned_encoder_vanished() -> None:
     docker.containers.run.assert_not_called()
     task = db.rows["transcode_tasks"][0]
     assert task.status == TranscodeTaskStatus.FAILED
-    assert task.last_error == "no enabled device has verified qsv_h265; re-probe or enable it in Settings > GPUs"
+    assert (
+        task.last_error
+        == "no enabled device has verified qsv_h265; re-probe or enable it in Settings > Transcoding > Transcode GPUs"
+    )
     failed = [e for e in sent if e["event_type"] == "task.failed"]
     assert len(failed) == 1
     assert failed[0]["payload"]["task_id"] == "txt_1"
@@ -779,7 +854,10 @@ async def test_failed_queued_task_keeps_application_open_while_a_sibling_task_is
     assert await disp.spawn_pending(db) == 0
     failed, sibling = db.rows["transcode_tasks"]
     assert failed.status == TranscodeTaskStatus.FAILED
-    assert failed.last_error == "no enabled device has verified qsv_h265; re-probe or enable it in Settings > GPUs"
+    assert (
+        failed.last_error
+        == "no enabled device has verified qsv_h265; re-probe or enable it in Settings > Transcoding > Transcode GPUs"
+    )
     assert sibling.status == TranscodeTaskStatus.IN_PROGRESS
     application = db.rows["session_applications"][0]
     assert application.status == SessionApplicationStatus.QUEUED
@@ -793,34 +871,34 @@ async def test_probing_device_is_never_claimed() -> None:
     db = _build_db(
         encoder="any_h265",
         gpus=[
-            (GpuVendor.NVENC, GpuStatus.AVAILABLE, ["h265"], None),
-            (GpuVendor.VAAPI, GpuStatus.AVAILABLE, ["h265"], None),
+            (GpuVendor.NVENC, ["h265"], None),
+            (GpuVendor.VAAPI, ["h265"], None),
         ],
     )
     disp = TranscodeDispatcher(_settings(), _db_factory(db), MagicMock(), WSHub())
     disp.probing_gpu_ids.add("gpu_0")
     assignment = await _claim(db, disp)
     assert assignment.gpu is not None and assignment.gpu.id == "gpu_1"
-    assert db.rows["gpus"][0].claimed_by_task_id is None
+    assert db.rows["transcode_tasks"][0].gpu_id == "gpu_1"
 
 
 async def test_pinned_encoder_whose_only_device_is_probing_queues() -> None:
     db = _build_db(
         encoder="qsv_h265",
-        gpus=[(GpuVendor.QSV, GpuStatus.AVAILABLE, ["h265"], None)],
+        gpus=[(GpuVendor.QSV, ["h265"], None)],
     )
     disp = TranscodeDispatcher(_settings(), _db_factory(db), MagicMock(), WSHub())
     disp.probing_gpu_ids.add("gpu_0")
     assignment = await _claim(db, disp)
     assert assignment.action == "queue"
     assert assignment.gpu is None
-    assert db.rows["gpus"][0].status == GpuStatus.AVAILABLE
+    assert db.rows["transcode_tasks"][0].gpu_id is None
 
 
 async def test_any_encoder_whose_only_device_is_probing_queues() -> None:
     db = _build_db(
         encoder="any_h265",
-        gpus=[(GpuVendor.NVENC, GpuStatus.AVAILABLE, ["h265"], None)],
+        gpus=[(GpuVendor.NVENC, ["h265"], None)],
     )
     disp = TranscodeDispatcher(_settings(), _db_factory(db), MagicMock(), WSHub())
     disp.probing_gpu_ids.add("gpu_0")
@@ -832,19 +910,19 @@ async def test_any_encoder_whose_only_device_is_probing_queues() -> None:
 async def test_preset_and_cpu_encoders_spawn_without_gpu(encoder: str, resolved: str | None) -> None:
     db = _build_db(
         encoder=encoder,
-        gpus=[(GpuVendor.NVENC, GpuStatus.AVAILABLE, ["h264", "h265"], None)],
+        gpus=[(GpuVendor.NVENC, ["h264", "h265"], None)],
     )
     assignment = await _claim(db)
     assert assignment.action == "spawn"
     assert assignment.gpu is None
     assert (assignment.encoder.id if assignment.encoder else None) == resolved
-    assert db.rows["gpus"][0].status == GpuStatus.AVAILABLE
+    assert db.rows["transcode_tasks"][0].gpu_id is None
 
 
 async def test_no_preset_spawns_without_gpu_or_encoder() -> None:
-    db = _build_db(gpus=[(GpuVendor.NVENC, GpuStatus.AVAILABLE, ["h265"], None)])
+    db = _build_db(gpus=[(GpuVendor.NVENC, ["h265"], None)])
     disp = TranscodeDispatcher(_settings(), _db_factory(db), MagicMock(), WSHub())
-    assignment = await disp._claim_gpu_for_task(db, db.rows["transcode_tasks"][0], None)
+    assignment = await disp._claim_gpu_for_task(db, db.rows["transcode_tasks"][0], None, live_claims={})
     assert (assignment.gpu, assignment.encoder, assignment.action) == (None, None, "spawn")
 
 
@@ -944,7 +1022,7 @@ async def test_fail_path_error_rolls_back_and_tick_continues() -> None:
 async def test_env_for_pinned_gpu_claim_carries_encoder_and_legacy_gpu_vars() -> None:
     db = _build_db(
         encoder="qsv_h265",
-        gpus=[(GpuVendor.QSV, GpuStatus.AVAILABLE, ["h264", "h265"], None)],
+        gpus=[(GpuVendor.QSV, ["h264", "h265"], None)],
     )
     docker = MagicMock()
     disp = TranscodeDispatcher(_settings(), _db_factory(db), docker, WSHub())
@@ -959,7 +1037,7 @@ async def test_env_for_pinned_gpu_claim_carries_encoder_and_legacy_gpu_vars() ->
 async def test_env_for_any_encoder_on_an_amd_row_resolves_vaapi_and_the_amd_image() -> None:
     db = _build_db(
         encoder="any_h265",
-        gpus=[(GpuVendor.VAAPI, GpuStatus.AVAILABLE, ["h264", "h265"], None)],
+        gpus=[(GpuVendor.VAAPI, ["h264", "h265"], None)],
     )
     docker = MagicMock()  # every image "exists"
     disp = TranscodeDispatcher(_settings(), _db_factory(db), docker, WSHub())
@@ -1025,7 +1103,7 @@ async def test_max_parallel_falls_back_to_env_when_unseeded() -> None:
 async def test_qsv_spawn_uses_derived_variant_when_it_exists() -> None:
     db = _build_db(
         encoder="any_h265",
-        gpus=[(GpuVendor.QSV, GpuStatus.AVAILABLE, ["h264", "h265"], None)],
+        gpus=[(GpuVendor.QSV, ["h264", "h265"], None)],
     )
     docker = MagicMock()  # every image "exists" (default MagicMock never raises)
     disp = TranscodeDispatcher(_settings(), _db_factory(db), docker, WSHub())
@@ -1038,7 +1116,7 @@ async def test_vaapi_spawn_falls_back_to_base_when_variant_missing() -> None:
 
     db = _build_db(
         encoder="any_h265",
-        gpus=[(GpuVendor.VAAPI, GpuStatus.AVAILABLE, ["h264", "h265"], None)],
+        gpus=[(GpuVendor.VAAPI, ["h264", "h265"], None)],
     )
     docker_client = MagicMock()
     docker_client.images.get.side_effect = docker_errors.ImageNotFound("nope")
@@ -1059,7 +1137,7 @@ async def test_vaapi_spawn_pulls_a_missing_variant_and_uses_it() -> None:
 
     db = _build_db(
         encoder="any_h265",
-        gpus=[(GpuVendor.VAAPI, GpuStatus.AVAILABLE, ["h264", "h265"], None)],
+        gpus=[(GpuVendor.VAAPI, ["h264", "h265"], None)],
     )
     docker_client = MagicMock()
     docker_client.images.get.side_effect = docker_errors.ImageNotFound("nope")
@@ -1076,7 +1154,7 @@ async def test_vaapi_spawn_pulls_a_missing_variant_and_uses_it() -> None:
 async def test_nvenc_spawn_uses_base_image_and_never_checks_a_variant() -> None:
     db = _build_db(
         encoder="any_h265",
-        gpus=[(GpuVendor.NVENC, GpuStatus.AVAILABLE, ["h264", "h265"], None)],
+        gpus=[(GpuVendor.NVENC, ["h264", "h265"], None)],
     )
     docker_client = MagicMock()
     disp = TranscodeDispatcher(_settings(), _db_factory(db), docker_client, WSHub())
@@ -1099,7 +1177,7 @@ async def test_cpu_spawn_uses_base_image() -> None:
 async def test_qsv_spawn_uses_override_without_checking_variant_exists() -> None:
     db = _build_db(
         encoder="any_h265",
-        gpus=[(GpuVendor.QSV, GpuStatus.AVAILABLE, ["h264", "h265"], None)],
+        gpus=[(GpuVendor.QSV, ["h264", "h265"], None)],
     )
     docker_client = MagicMock()
     disp = TranscodeDispatcher(
@@ -1129,23 +1207,26 @@ def _invalid_blocks(*families: str) -> dict[str, Any]:
 
 
 _NV_AND_QSV = [
-    (GpuVendor.NVENC, GpuStatus.AVAILABLE, ["h265"], None),
-    (GpuVendor.QSV, GpuStatus.AVAILABLE, ["h265"], None),
+    (GpuVendor.NVENC, ["h265"], None),
+    (GpuVendor.QSV, ["h265"], None),
 ]
-_AMD_ONLY = [(GpuVendor.VAAPI, GpuStatus.AVAILABLE, ["h265"], None)]
+_AMD_ONLY = [(GpuVendor.VAAPI, ["h265"], None)]
 
 
 def _settings_db(
     settings: dict[str, Any] | None,
     *,
     encoder: str = "any_h265",
-    gpus: list[tuple[GpuVendor, GpuStatus, list[str], str | None]] | None = None,
+    gpus: list[tuple[GpuVendor, list[str], str | None]] | None = None,
     preset_ref: str = "H.265 MKV 1080p30",
+    family_bases: dict[str, str] | None = None,
 ) -> FakeSession:
     db = _build_db(encoder=encoder, gpus=_NV_AND_QSV if gpus is None else gpus)
     preset = db.rows["transcode_presets"][0]
+    preset.is_builtin = False
     preset.handbrake_settings = settings
     preset.preset_ref = preset_ref
+    preset.family_bases = STOCK_GPU_BASES.get(preset_ref) if family_bases is None else family_bases
     return db
 
 
@@ -1165,29 +1246,59 @@ async def test_valid_settings_claim_the_nvidia_device() -> None:
     assert assignment.encoder is not None and assignment.encoder.id == "nvenc_h265"
 
 
-async def test_an_invalid_nvenc_family_reroutes_to_qsv(caplog: pytest.LogCaptureFixture) -> None:
+@pytest.fixture
+def skipped(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, Any]]:
+    """The invalid families each `transcode.encoder_skipped` job-log line was asked for."""
+    calls: list[dict[str, Any]] = []
+
+    async def _record(_db: Any, _task: Any, invalid: dict[str, Any]) -> None:
+        calls.append(invalid)
+
+    monkeypatch.setattr("arm_backend.transcode_dispatcher.announce_skipped_families", _record)
+    return calls
+
+
+async def test_an_invalid_nvenc_family_reroutes_to_qsv() -> None:
     db = _settings_db(_invalid_blocks("nvenc_h265"))
-    with caplog.at_level("INFO", logger="arm_backend.transcode_dispatcher"):
-        assignment = await _settings_claim(db)
+    assignment = await _settings_claim(db)
     assert assignment.gpu is db.rows["gpus"][1]
     assert assignment.encoder is not None and assignment.encoder.id == "qsv_h265"
-    skipped = [r.getMessage() for r in caplog.records if r.getMessage().startswith("skipping ")]
-    assert skipped == [
-        "skipping nvenc_h265 for task txt_1: 'nope' is not one of fastest, faster, fast, medium, slow, slower, "
-        "slowest for nvenc_h265"
-    ]
+    assert assignment.fallback_reason is None
+    assert assignment.skipped is not None and list(assignment.skipped) == ["nvenc_h265"]
+    assert assignment.skipped["nvenc_h265"][0].message.startswith("'nope' is not one of fastest")
 
 
-async def test_nvenc_and_qsv_invalid_with_no_cpu_block_spawns_on_cpu(caplog: pytest.LogCaptureFixture) -> None:
+async def test_a_spawn_logs_its_skipped_families_once(skipped: list[dict[str, Any]]) -> None:
+    db = _settings_db(_invalid_blocks("nvenc_h265"))
+    await _settings_dispatcher(db).spawn_pending(db)
+    (invalid,) = skipped
+    assert list(invalid) == ["nvenc_h265"]
+
+
+async def test_a_task_held_for_a_full_cpu_pool_logs_no_skipped_families(skipped: list[dict[str, Any]]) -> None:
     db = _settings_db(_invalid_blocks("nvenc_h265", "qsv_h265"))
-    with caplog.at_level("INFO", logger="arm_backend.transcode_dispatcher"):
-        assignment = await _settings_claim(db)
+    from arm_backend.constants import CONFIG_SINGLETON_ID
+    from arm_common import Config
+
+    db.rows["config"] = [Config(id=CONFIG_SINGLETON_ID, max_parallel_transcodes=4, max_parallel_cpu_transcodes=0)]
+    disp = _settings_dispatcher(db)
+    await disp.spawn_pending(db)
+    await disp.spawn_pending(db)
+    assert db.rows["transcode_tasks"][0].pool is None
+    assert not skipped
+
+
+async def test_nvenc_and_qsv_invalid_with_no_cpu_block_spawns_on_cpu() -> None:
+    db = _settings_db(_invalid_blocks("nvenc_h265", "qsv_h265"))
+    assignment = await _settings_claim(db)
     assert assignment.action == "spawn"
     assert assignment.gpu is None
     assert assignment.encoder is not None and assignment.encoder.id == "cpu_h265"
-    assert all(g.status == GpuStatus.AVAILABLE for g in db.rows["gpus"])
-    skipped = [r.getMessage().split(":")[0] for r in caplog.records if r.getMessage().startswith("skipping ")]
-    assert skipped == ["skipping nvenc_h265 for task txt_1", "skipping qsv_h265 for task txt_1"]
+    assert all(t.gpu_id is None for t in db.rows["transcode_tasks"])
+    reason = str(assignment.fallback_reason)
+    assert reason.startswith("the profile's settings are invalid for nvenc_h265: 'nope' is not one of")
+    assert "; qsv_h265: 'nope' is not one of" in reason
+    assert assignment.skipped is not None and list(assignment.skipped) == ["nvenc_h265", "qsv_h265"]
 
 
 async def test_every_family_invalid_fails_the_task_with_every_reason() -> None:
@@ -1206,7 +1317,7 @@ async def test_a_pinned_invalid_family_fails_the_task() -> None:
     assignment = await _settings_claim(db)
     assert assignment.action == "fail"
     assert str(assignment.reason).startswith("no valid encoder for this preset: nvenc_h265: 'nope'")
-    assert db.rows["gpus"][0].status == GpuStatus.AVAILABLE
+    assert db.rows["transcode_tasks"][0].gpu_id is None
 
 
 async def test_a_cpu_encoder_with_an_invalid_block_fails_the_task() -> None:
@@ -1233,33 +1344,62 @@ async def test_an_unknown_base_preset_fails_the_task_with_its_message() -> None:
 
 
 @pytest.mark.parametrize("store", [None, "empty"])
-async def test_without_a_loaded_schema_settings_are_not_checked(store: Any) -> None:
+@pytest.mark.parametrize("encoder", ["any_h265", "nvenc_h265", "cpu_h265"])
+async def test_claim_queues_a_settings_task_without_a_schema(store: Any, encoder: str) -> None:
     from arm_backend.handbrake_schema_store import SchemaStore
+    from arm_backend.ten_bit import SCHEMA_WAIT_DETAIL
 
-    db = _settings_db(_invalid_blocks("nvenc_h265", "qsv_h265", "x265"))
+    db = _settings_db({"common": {}, "encoders": {"nvenc_h265": {"VideoPreset": "slow"}}}, encoder=encoder)
     assignment = await _settings_claim(db, SchemaStore() if store == "empty" else None)
+    assert assignment.action == "queue"
+    assert assignment.gpu is None
+    assert assignment.reason == SCHEMA_WAIT_DETAIL
+    assert assignment.encoder is not None and assignment.encoder.id == encoder
+    assert db.rows["transcode_tasks"][0].gpu_id is None
+
+
+async def test_claim_queues_a_settings_task_on_the_preset_encoder_without_a_schema() -> None:
+    from arm_backend.ten_bit import SCHEMA_WAIT_DETAIL
+
+    db = _settings_db({"common": {}, "encoders": {"x265": {"VideoPreset": "slow"}}}, encoder="preset")
+    assignment = await _settings_claim(db, None)
+    assert assignment == GpuAssignment(gpu=None, encoder=None, action="queue", reason=SCHEMA_WAIT_DETAIL)
+
+
+async def test_claim_without_settings_ignores_a_missing_schema() -> None:
+    db = _settings_db(None)
+    assignment = await _settings_claim(db, None)
+    assert assignment.action == "spawn"
     assert assignment.gpu is db.rows["gpus"][0]
     assert assignment.encoder is not None and assignment.encoder.id == "nvenc_h265"
 
 
-@pytest.mark.parametrize("store", [None, "empty"])
-async def test_without_a_loaded_schema_a_settings_preset_never_lands_on_vaapi(store: Any) -> None:
-    """No schema is needed: the ffmpeg VAAPI engine cannot apply HandBrake settings."""
-    from arm_backend.handbrake_schema_store import SchemaStore
-
-    db = _settings_db(_invalid_blocks("x265"), gpus=_AMD_ONLY)
-    assignment = await _settings_claim(db, SchemaStore() if store == "empty" else None)
-    assert assignment == GpuAssignment(gpu=None, encoder=assignment.encoder, action="spawn")
-    assert assignment.encoder is not None and assignment.encoder.id == "cpu_h265"
-    assert db.rows["gpus"][0].status == GpuStatus.AVAILABLE
+async def test_spawn_pending_logs_the_schema_wait_once(job_log: LineCapture) -> None:
+    db = _settings_db({"common": {}, "encoders": {"nvenc_h265": {"VideoPreset": "slow"}}})
+    subject = _busy_gpu_db()
+    db.rows["jobs"], db.rows["tracks"] = subject.rows["jobs"], subject.rows["tracks"]
+    docker = MagicMock()
+    disp = _settings_dispatcher(db, None, docker)
+    assert await disp.spawn_pending(db) == 0
+    assert await disp.spawn_pending(db) == 0
+    docker.containers.run.assert_not_called()
+    assert db.rows["transcode_tasks"][0].status == TranscodeTaskStatus.QUEUED
+    waits = job_log.lines(event="transcode.waiting")
+    assert [line["fields"]["state"] for line in waits] == ["waiting"]
+    assert waits[0]["fields"]["reason"] == "waiting for the HandBrake schema"
 
 
 async def test_settings_on_an_amd_only_host_spawn_on_cpu_never_vaapi() -> None:
     db = _settings_db({"common": {}, "encoders": {"x265": {"VideoPreset": "slow"}}}, gpus=_AMD_ONLY)
     assignment = await _settings_claim(db)
-    assert assignment == GpuAssignment(gpu=None, encoder=assignment.encoder, action="spawn")
+    assert assignment == GpuAssignment(
+        gpu=None,
+        encoder=assignment.encoder,
+        action="spawn",
+        fallback_reason="the profile's HandBrake settings cannot run on AMD VAAPI (ffmpeg engine)",
+    )
     assert assignment.encoder is not None and assignment.encoder.id == "cpu_h265"
-    assert db.rows["gpus"][0].status == GpuStatus.AVAILABLE
+    assert db.rows["transcode_tasks"][0].gpu_id is None
 
 
 async def test_no_settings_on_an_amd_only_host_claim_vaapi_as_today() -> None:
@@ -1269,23 +1409,70 @@ async def test_no_settings_on_an_amd_only_host_claim_vaapi_as_today() -> None:
     assert assignment.encoder is not None and assignment.encoder.id == "vaapi_h265"
 
 
-async def test_a_queued_claim_logs_no_skipped_family(caplog: pytest.LogCaptureFixture) -> None:
+async def test_a_queued_claim_carries_no_skipped_family() -> None:
     gpus = [
-        (GpuVendor.NVENC, GpuStatus.AVAILABLE, ["h265"], None),
-        (GpuVendor.QSV, GpuStatus.BUSY, ["h265"], "txt_other"),
+        (GpuVendor.NVENC, ["h265"], None),
+        (GpuVendor.QSV, ["h265"], "txt_other"),
     ]
     db = _settings_db(_invalid_blocks("nvenc_h265"), gpus=gpus)
-    with caplog.at_level("INFO", logger="arm_backend.transcode_dispatcher"):
-        assignment = await _settings_claim(db)
+    assignment = await _settings_claim(db)
     assert assignment.action == "queue"
-    assert not [r for r in caplog.records if r.getMessage().startswith("skipping ")]
+    assert assignment.skipped is None
+
+
+_NV_ONLY: list[tuple[GpuVendor, list[str], str | None]] = [(GpuVendor.NVENC, ["h265"], None)]
+
+
+async def test_any_profile_without_gpu_base_falls_back_to_cpu() -> None:
+    db = _settings_db(None, gpus=_NV_ONLY, preset_ref="H.265 MKV 720p30")
+    assignment = await _settings_claim(db)
+    assert assignment.action == "spawn" and assignment.gpu is None
+    assert assignment.encoder is not None and assignment.encoder.id == "cpu_h265"
+    assert assignment.fallback_reason == "the profile has no base preset for nvenc_h265"
+    assert assignment.skipped is not None and list(assignment.skipped) == ["nvenc_h265", "qsv_h265"]
+    assert assignment.skipped["nvenc_h265"][0].message == "no nvenc_h265 base preset for this profile"
+
+
+async def test_gpu_only_base_on_cpu_only_install_fails_with_reason() -> None:
+    db = _settings_db(None, gpus=[], preset_ref="H.265 NVENC 1080p")
+    assignment = await _settings_claim(db)
+    assert assignment.action == "fail"
+    assert "no x265 base preset" in str(assignment.reason)
+
+
+async def test_a_cpu_profile_on_a_gpu_base_fails() -> None:
+    db = _settings_db(None, encoder="cpu_h265", preset_ref="H.265 NVENC 1080p")
+    assignment = await _settings_claim(db)
+    assert assignment.action == "fail"
+    assert assignment.reason == (
+        "no valid encoder for this preset: 'H.265 NVENC 1080p' does not encode with x265, so this profile cannot run. "
+        "Delete it, then import it or create it again."
+    )
+
+
+async def test_builtin_any_profile_claims_nvenc() -> None:
+    from arm_backend.seeders import TRANSCODE_PRESETS
+
+    row = next(r for r in TRANSCODE_PRESETS if r["id"] == "tpr_builtin_tv_plex_1080p_h265")
+    db = _build_db(gpus=_NV_ONLY)
+    db.rows["transcode_presets"] = [TranscodePreset(**{**row, "id": "tpr_x"}, is_builtin=True)]
+    assignment = await _settings_claim(db)
+    assert assignment.gpu is db.rows["gpus"][0]
+    assert assignment.encoder is not None and assignment.encoder.id == "nvenc_h265"
 
 
 # --- once-per-wait GPU log ----------------------------------------------------
 
 
+def _release_other_task(db: FakeSession) -> None:
+    """The task holding the device in `_busy_gpu_db` lets go of it."""
+    other = next(t for t in db.rows["transcode_tasks"] if t.id == "other-task")
+    other.gpu_id = None
+    other.pool = None
+
+
 def _busy_gpu_db(encoder: str = "any_h265") -> FakeSession:
-    db = _build_db(encoder=encoder, gpus=[(GpuVendor.QSV, GpuStatus.BUSY, ["h264", "h265"], "other-task")])
+    db = _build_db(encoder=encoder, gpus=[(GpuVendor.QSV, ["h264", "h265"], "other-task")])
     db.rows["jobs"] = [
         Job(
             id="job_01JZXR7K3M5Q8N4VWA00000001",
@@ -1315,8 +1502,7 @@ async def test_a_gpu_wait_logs_once_and_resumes_when_the_task_spawns(job_log: Li
     assert waiting["msg"] == "transcode waiting for a GPU encoder (any_h265): track 1/1"
     assert waiting["job_id"] == "job_01JZXR7K3M5Q8N4VWA00000001"
 
-    gpu = db.rows["gpus"][0]
-    gpu.status, gpu.claimed_by_task_id = GpuStatus.AVAILABLE, None
+    _release_other_task(db)
     assert await disp.spawn_pending(db) == 1
     assert _wait_states(job_log) == ["waiting", "resumed"]
 
@@ -1327,18 +1513,21 @@ async def test_a_spawned_task_not_yet_claimed_does_not_wait_again(job_log: LineC
     db = _busy_gpu_db()
     disp = TranscodeDispatcher(_settings(), _db_factory(db), MagicMock(), WSHub())
     await disp.spawn_pending(db)
-    gpu = db.rows["gpus"][0]
-    gpu.status, gpu.claimed_by_task_id = GpuStatus.AVAILABLE, None
+    _release_other_task(db)
     assert await disp.spawn_pending(db) == 1
     assert db.rows["transcode_tasks"][0].status == TranscodeTaskStatus.QUEUED
     assert await disp.spawn_pending(db) == 0
     assert await disp.spawn_pending(db) == 0
     assert _wait_states(job_log) == ["waiting", "resumed"]
 
-    # Once the task leaves the queue it is forgotten: queued again later, it waits afresh.
-    db.rows["transcode_tasks"][0].status = TranscodeTaskStatus.IN_PROGRESS
+    # Once the task leaves the queue it is forgotten: requeued later (holding
+    # nothing) while another task holds the device, it waits afresh.
+    task = db.rows["transcode_tasks"][0]
+    task.status = TranscodeTaskStatus.IN_PROGRESS
     await disp.spawn_pending(db)
-    db.rows["transcode_tasks"][0].status = TranscodeTaskStatus.QUEUED
+    task.status, task.gpu_id, task.pool = TranscodeTaskStatus.QUEUED, None, None
+    other = next(t for t in db.rows["transcode_tasks"] if t.id == "other-task")
+    other.gpu_id, other.pool = "gpu_0", TranscodePool.GPU
     await disp.spawn_pending(db)
     assert _wait_states(job_log) == ["waiting", "resumed", "waiting"]
 
@@ -1381,3 +1570,175 @@ async def test_the_spawn_line_is_debug(caplog: pytest.LogCaptureFixture) -> None
         assert await disp.spawn_pending(db) == 1
     (record,) = [r for r in caplog.records if r.getMessage().startswith("transcode spawned")]
     assert record.levelname == "DEBUG"
+
+
+# --- Require 10-bit ------------------------------------------------------------------
+
+
+def _ten_bit_db(
+    *,
+    ten_bit: TenBitBehaviour = TenBitBehaviour.REQUIRE_10BIT,
+    encoder: str = "any_h265",
+    depth: int = 10,
+    gpus: list[tuple[GpuVendor, list[str], str | None]] | None = None,
+) -> FakeSession:
+    """A user profile whose NVENC and QSV blocks encode at `depth` bits, under the global `ten_bit`."""
+    blocks = {"nvenc_h265": {"bit_depth": depth}, "qsv_h265": {"bit_depth": depth}}
+    db = _settings_db(
+        {"common": {}, "encoders": blocks},
+        encoder=encoder,
+        gpus=[(GpuVendor.NVENC, ["h265"], None)] if gpus is None else gpus,
+    )
+    db.rows["config"] = [Config(id=1, transcode_ten_bit=ten_bit)]
+    return db
+
+
+async def test_allow_claims_an_eight_bit_gpu_for_a_ten_bit_profile() -> None:
+    db = _ten_bit_db(ten_bit=TenBitBehaviour.ALLOW_8BIT, encoder="nvenc_h265")
+    assignment = await _settings_claim(db)
+    assert assignment.action == "spawn"
+    assert assignment.gpu is db.rows["gpus"][0]
+
+
+async def test_require_with_only_eight_bit_gpus_queues_any_instead_of_cpu() -> None:
+    db = _ten_bit_db()
+    assignment = await _settings_claim(db)
+    assert assignment.action == "queue"
+    assert assignment.gpu is None
+    assert assignment.encoder is not None and assignment.encoder.id == "any_h265"
+    assert assignment.reason == (
+        "Require 10-bit: no enabled device has verified 10-bit h265 for any_h265; re-probe or enable one in "
+        "Settings > GPUs, or allow 8-bit"
+    )
+    assert db.rows["transcode_tasks"][0].gpu_id is None
+
+
+async def test_pinned_require_with_no_ten_bit_device_queues_with_the_ten_bit_reason() -> None:
+    db = _ten_bit_db(encoder="nvenc_h265")
+    assignment = await _settings_claim(db)
+    assert assignment.action == "queue"
+    assert str(assignment.reason).startswith(
+        "Require 10-bit: no enabled device has verified 10-bit h265 for nvenc_h265"
+    )
+    assert db.rows["transcode_tasks"][0].gpu_id is None
+
+
+@pytest.mark.parametrize("kinds", [None, ["h264"]])
+async def test_require_without_any_gpu_for_the_codec_falls_back_to_cpu(kinds: list[str] | None) -> None:
+    gpus = [] if kinds is None else [(GpuVendor.NVENC, kinds, None)]
+    db = _ten_bit_db(gpus=gpus)
+    assignment = await _settings_claim(db)
+    assert assignment.action == "spawn"
+    assert assignment.gpu is None
+    assert assignment.encoder is not None and assignment.encoder.id == "cpu_h265"
+
+
+async def test_require_claims_the_ten_bit_device_over_an_eight_bit_one() -> None:
+    db = _ten_bit_db(
+        gpus=[
+            (GpuVendor.NVENC, ["h265"], None),
+            (GpuVendor.QSV, ["h265", "h265_10"], None),
+        ]
+    )
+    assignment = await _settings_claim(db)
+    assert assignment.action == "spawn"
+    assert assignment.gpu is db.rows["gpus"][1]
+    assert assignment.encoder is not None and assignment.encoder.id == "qsv_h265"
+
+
+async def test_require_waits_for_the_busy_ten_bit_device() -> None:
+    db = _ten_bit_db(
+        gpus=[
+            (GpuVendor.QSV, ["h265"], None),
+            (GpuVendor.NVENC, ["h265", "h265_10"], "other-task"),
+        ]
+    )
+    assignment = await _settings_claim(db)
+    assert assignment.action == "queue"
+    assert assignment.reason is None
+    assert db.rows["transcode_tasks"][0].gpu_id is None
+
+
+async def test_require_on_an_eight_bit_profile_changes_nothing() -> None:
+    db = _ten_bit_db(depth=8)
+    assignment = await _settings_claim(db)
+    assert assignment.action == "spawn"
+    assert assignment.gpu is db.rows["gpus"][0]
+
+
+@pytest.mark.parametrize("encoder", ["any_h265", "nvenc_h265"])
+async def test_unprobed_after_0093_queues_instead_of_cpu_fallback(encoder: str) -> None:
+    db = _ten_bit_db(encoder=encoder)
+    db.rows["gpus"][0].probed_at = None
+    db.rows["gpus"][0].encoder_kinds = []
+    disp = _settings_dispatcher(db)
+    disp.pending_probe_gpu_ids.add("gpu_0")
+    assignment = await _claim(db, disp)
+    assert assignment.action == "queue"
+    assert assignment.reason == "waiting for GPU probe"
+
+
+async def test_require_waits_for_the_probe_of_a_device_that_may_have_ten_bit() -> None:
+    db = _ten_bit_db(
+        gpus=[
+            (GpuVendor.NVENC, ["h265"], None),
+            (GpuVendor.QSV, [], None),
+        ]
+    )
+    db.rows["gpus"][1].probed_at = None
+    disp = _settings_dispatcher(db)
+    disp.pending_probe_gpu_ids.add("gpu_1")
+    assignment = await _claim(db, disp)
+    assert assignment.action == "queue"
+    assert assignment.reason == "waiting for GPU probe"
+
+
+@pytest.mark.parametrize(
+    ("global_ten_bit", "profile_ten_bit", "action"),
+    [
+        (TenBitBehaviour.ALLOW_8BIT, TenBitBehaviour.REQUIRE_10BIT, "queue"),
+        (TenBitBehaviour.REQUIRE_10BIT, TenBitBehaviour.ALLOW_8BIT, "spawn"),
+    ],
+)
+async def test_profile_override_beats_global_in_the_claim(
+    global_ten_bit: TenBitBehaviour, profile_ten_bit: TenBitBehaviour, action: str
+) -> None:
+    db = _ten_bit_db(ten_bit=global_ten_bit)
+    db.rows["transcode_presets"][0].behaviours = {"ten_bit": profile_ten_bit.value}
+    assignment = await _settings_claim(db)
+    assert assignment.action == action
+
+
+async def test_require_without_a_config_row_uses_the_allow_default() -> None:
+    db = _ten_bit_db()
+    db.rows["config"] = []
+    assignment = await _settings_claim(db)
+    assert assignment.action == "spawn"
+
+
+@pytest.mark.parametrize(("store", "action"), [("fixture", "queue"), (None, "spawn")])
+async def test_a_plain_profile_on_a_ten_bit_base_needs_the_schema_for_the_rule(store: Any, action: str) -> None:
+    """A profile without settings is not held for the schema, so the rule applies only once one is loaded."""
+    db = _settings_db(
+        None,
+        encoder="any_av1",
+        gpus=[(GpuVendor.QSV, ["av1"], None)],
+        preset_ref="AV1 QSV 2160p 4K",
+        family_bases={},
+    )
+    db.rows["config"] = [Config(id=1, transcode_ten_bit=TenBitBehaviour.REQUIRE_10BIT)]
+    assignment = await _settings_claim(db, store)
+    assert assignment.action == action
+
+
+async def test_spawn_pending_keeps_a_require_task_queued_and_logs_why(job_log: LineCapture) -> None:
+    db = _ten_bit_db()
+    subject = _busy_gpu_db()
+    db.rows["jobs"], db.rows["tracks"] = subject.rows["jobs"], subject.rows["tracks"]
+    docker = MagicMock()
+    disp = _settings_dispatcher(db, docker=docker)
+    assert await disp.spawn_pending(db) == 0
+    docker.containers.run.assert_not_called()
+    assert db.rows["transcode_tasks"][0].status == TranscodeTaskStatus.QUEUED
+    (waiting,) = job_log.lines(event="transcode.waiting")
+    assert str(waiting["fields"]["reason"]).startswith("Require 10-bit")

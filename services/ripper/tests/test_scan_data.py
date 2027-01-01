@@ -1,10 +1,8 @@
-"""scan_data: blkid label fallback plus the video-layout sniff for ISO images and discs in a drive."""
+"""scan_data: blkid label fallback plus the video-layout check of the image or disc."""
 
 from __future__ import annotations
 
 import asyncio
-import logging
-import threading
 from pathlib import Path
 
 import pytest
@@ -37,62 +35,47 @@ def blkid_label(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(data_module.asyncio, "create_subprocess_exec", _exec)
 
 
-def _image(tmp_path: Path, payload: bytes) -> str:
-    iso = tmp_path / "movie.iso"
-    iso.write_bytes(b"\0" * 4096 + payload + b"\0" * 4096)
-    return str(iso)
+@pytest.fixture
+def layout(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """Stand in for the layout check: a path naming `bluray` or `dvd` carries that layout. Returns the checked
+    paths."""
+    checked: list[str] = []
 
+    async def _probe(path: str) -> DiscType | None:
+        checked.append(path)
+        return next((kind for kind in (DiscType.BLURAY, DiscType.DVD) if kind.value in path), None)
 
-def test_sniff_finds_utf16_bdmv(tmp_path: Path) -> None:
-    assert data_module.sniff_video_image(_image(tmp_path, "BDMV".encode("utf-16-be"))) is DiscType.BLURAY
-
-
-def test_sniff_finds_ascii_video_ts(tmp_path: Path) -> None:
-    assert data_module.sniff_video_image(_image(tmp_path, b"VIDEO_TS")) is DiscType.DVD
-
-
-def test_sniff_none_for_plain_data(tmp_path: Path) -> None:
-    assert data_module.sniff_video_image(_image(tmp_path, b"just some files")) is None
-
-
-def test_sniff_none_when_unreadable(tmp_path: Path) -> None:
-    assert data_module.sniff_video_image(str(tmp_path / "missing.iso")) is None
+    monkeypatch.setattr(data_module, "probe_layout", _probe)
+    return checked
 
 
 @pytest.mark.usefixtures("blkid_label")
-def test_scan_data_iso_with_bdmv_is_bluray(tmp_path: Path) -> None:
-    out = asyncio.run(data_module.scan_data(_image(tmp_path, "BDMV".encode("utf-16-be"))))
+def test_scan_data_iso_with_a_blu_ray_layout_is_bluray(layout: list[str]) -> None:
+    out = asyncio.run(data_module.scan_data("/iso/bluray.iso"))
     assert out.disc_type is DiscType.BLURAY
     assert out.volume_label == "Half_Baked"
     assert out.titles == []
 
 
 @pytest.mark.usefixtures("blkid_label")
-def test_scan_data_iso_without_layout_is_data(tmp_path: Path) -> None:
-    out = asyncio.run(data_module.scan_data(_image(tmp_path, b"backup files")))
+def test_scan_data_without_a_layout_is_data(layout: list[str]) -> None:
+    out = asyncio.run(data_module.scan_data("/iso/backup.iso"))
     assert out.disc_type is DiscType.DATA
     assert out.volume_label == "Half_Baked"
 
 
 @pytest.mark.usefixtures("blkid_label")
-def test_scan_data_files_a_disc_with_bdmv_as_a_bluray(monkeypatch: pytest.MonkeyPatch) -> None:
-    """#674: a Blu-ray in a drive whose MakeMKV scan failed is a video job with no titles, not a data disc."""
-    sniffed: list[str] = []
+def test_scan_data_checks_a_physical_disc_for_a_layout(layout: list[str], monkeypatch: pytest.MonkeyPatch) -> None:
+    """A physical Blu-ray MakeMKV found nothing on is a Blu-ray with no titles, not a data disc to dd."""
 
-    def _sniff(path: str) -> DiscType | None:
-        sniffed.append(path)
+    async def _probe(path: str) -> DiscType | None:
+        layout.append(path)
         return DiscType.BLURAY
 
-    monkeypatch.setattr(data_module, "sniff_video_image", _sniff)
+    monkeypatch.setattr(data_module, "probe_layout", _probe)
     out = asyncio.run(data_module.scan_data("/dev/sr0"))
-    assert (out.disc_type, out.volume_label, out.titles) == (DiscType.BLURAY, "Half_Baked", [])
-    assert sniffed == ["/dev/sr0"]
-
-
-@pytest.mark.usefixtures("blkid_label")
-def test_scan_data_files_a_disc_without_a_video_layout_as_data(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(data_module, "sniff_video_image", lambda _path: None)
-    assert asyncio.run(data_module.scan_data("/dev/sr0")).disc_type is DiscType.DATA
+    assert out.disc_type is DiscType.BLURAY
+    assert layout == ["/dev/sr0"]
 
 
 class _HangingProc:
@@ -182,41 +165,3 @@ def test_blkid_stdout_timeout_kills_reaps_and_returns_none(monkeypatch: pytest.M
     assert asyncio.run(data_module._blkid_stdout("/dev/sr0")) is None
     assert proc.killed
     assert proc.waited
-
-
-def test_sniffed_video_type_logs_found_layout(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
-    path = _image(tmp_path, "BDMV".encode("utf-16-be"))
-    with caplog.at_level(logging.INFO, logger="arm_ripper.scan.data"):
-        kind = asyncio.run(data_module._sniffed_video_type(path))
-    assert kind is DiscType.BLURAY
-    assert [r.getMessage() for r in caplog.records] == [
-        f"image {path} carries a bluray layout; classifying as bluray with no titles"
-    ]
-
-
-def test_sniffed_video_type_none_without_layout(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
-    with caplog.at_level(logging.INFO, logger="arm_ripper.scan.data"):
-        kind = asyncio.run(data_module._sniffed_video_type(_image(tmp_path, b"backup files")))
-    assert kind is None
-    assert caplog.records == []
-
-
-def test_sniffed_video_type_gives_up_on_a_read_that_hangs(
-    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
-) -> None:
-    """A damaged disc can hold the read in the kernel's retries; the disc is then classified by its label alone."""
-    release = threading.Event()
-
-    def _hang(_path: str) -> DiscType | None:
-        release.wait(5)
-        return DiscType.BLURAY
-
-    monkeypatch.setattr(data_module, "sniff_video_image", _hang)
-    monkeypatch.setattr(data_module, "SNIFF_TIMEOUT_SECONDS", 0.05)
-    with caplog.at_level(logging.WARNING, logger="arm_ripper.scan.data"):
-        kind = asyncio.run(data_module._sniffed_video_type("/dev/sr0"))
-    release.set()
-    assert kind is None
-    assert [r.getMessage() for r in caplog.records] == [
-        "reading /dev/sr0 for a video layout took over 0.05s; classifying it by its label only"
-    ]

@@ -13,7 +13,6 @@ const rip = (over = {}) => ({
 	media_type: 'movie' as const,
 	is_builtin: false,
 	track_selection: 'main_feature' as const,
-	identification_mode: 'required' as const,
 	output_mode: 'tracks' as const,
 	track_filters_json: null,
 	created_by_user_id: null,
@@ -30,6 +29,9 @@ const transcode = (over = {}) => ({
 	tool: 'handbrake' as const,
 	preset_ref: null,
 	handbrake_settings: null,
+	family_bases: null,
+	behaviours: null,
+	imported: false,
 	container: 'mkv' as const,
 	encoder: 'any_h265',
 	extra_args: null,
@@ -50,7 +52,6 @@ describe('ripPresetColumns', () => {
 			'Media',
 			'Type',
 			'Tracks',
-			'Identification',
 			'Output',
 			'Track filters',
 			'Used by'
@@ -65,32 +66,25 @@ describe('ripPresetColumns', () => {
 			media: { text: 'Movie', pill: { tone: 'movie' } },
 			type: { text: 'Custom', pill: { tone: 'custom' } },
 			tracks: { text: 'Main feature' },
-			identification: { text: 'Required', muted: false },
 			output: { text: 'Tracks' },
 			filters: { text: 'None', muted: true },
 			usedBy: { text: '2', muted: false }
 		});
 	});
 
-	it('formats a built-in preset that skips identification and is unused', () => {
-		const c = cells(ripPresetColumns({}), rip({ is_builtin: true, identification_mode: 'skip' }));
+	it('formats a built-in preset that is unused', () => {
+		const c = cells(ripPresetColumns({}), rip({ is_builtin: true }));
 		expect(c).toMatchObject({
 			type: { text: 'Built-in', pill: { tone: 'builtin' } },
-			identification: { text: 'Skipped', muted: true },
 			usedBy: { text: '0', muted: true }
 		});
 	});
 
 	it('counts track filters, singular and plural, and ignores an empty object', () => {
-		const filters = (o: Record<string, unknown> | null) => ripPresetColumns({})[6].cell(rip({ track_filters_json: o }));
+		const filters = (o: Record<string, unknown> | null) => ripPresetColumns({})[5].cell(rip({ track_filters_json: o }));
 		expect(filters({ min_length_seconds: 1200 })).toEqual({ text: '1 filter' });
 		expect(filters({ a: 1, b: 2 })).toEqual({ text: '2 filters' });
 		expect(filters({})).toEqual({ text: 'None', muted: true });
-	});
-
-	it('shows an unknown identification mode as it is', () => {
-		const cell = ripPresetColumns({})[4].cell(rip({ identification_mode: 'future_mode' }));
-		expect(cell).toEqual({ text: 'future_mode', muted: false });
 	});
 });
 
@@ -144,6 +138,22 @@ describe('transcodePresetColumns', () => {
 			transcode({ issues: [{ key: 'k', code: 'unknown_key' as const, message: 'm' }] })
 		);
 		expect(cell).toEqual({ text: 'H.265 MKV', badges: [{ text: 'Needs review', tone: 'warn' }] });
+	});
+
+	it('flags an imported preset with an Imported badge, after Needs review', () => {
+		expect(transcodePresetColumns({})[0].cell(transcode({ imported: true }))).toEqual({
+			text: 'H.265 MKV',
+			badges: [{ text: 'Imported', tone: 'info' }]
+		});
+		const both = transcodePresetColumns({})[0].cell(
+			transcode({ imported: true, issues: [{ key: 'k', code: 'unknown_key' as const, message: 'm' }] })
+		);
+		expect(both).toMatchObject({
+			badges: [
+				{ text: 'Needs review', tone: 'warn' },
+				{ text: 'Imported', tone: 'info' }
+			]
+		});
 	});
 
 	it('notes that an encoder lands on the CPU on this host', () => {

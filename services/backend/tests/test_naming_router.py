@@ -24,7 +24,7 @@ from arm_common import (
     TranscodeTool,
     User,
 )
-from arm_common.enums import DiscType, JobStatus, TrackKind
+from arm_common.enums import DiscType, JobStatus, TrackKind, TrackRole
 from arm_common.models.user import GUEST_ROLE
 
 from tests._fakes import FakeSession
@@ -169,6 +169,7 @@ def test_job_naming_preview_renders_filenames(signing_key: bytes) -> None:
     assert set(items[0]) == {"track_id", "track_number", "output_path", "output_dir", "output_name"}
     assert "job_output_dir" in body
     assert body["job_output_name"] == "Iron Man"
+    assert body["routed"] is True
 
 
 def test_job_naming_preview_session_id_overrides_effective_session(signing_key: bytes) -> None:
@@ -193,6 +194,7 @@ def test_job_naming_preview_session_id_overrides_effective_session(signing_key: 
         r = client.get(f"/api/jobs/{_JOB_ID_1}/naming-preview", params={"session_id": "ses_flat"}, headers=_auth(token))
     assert r.status_code == 200, r.text
     assert r.json()["items"][0]["output_path"] == "flat/Iron Man.mkv"
+    assert r.json()["session_name"] == "Flat"
 
 
 def test_job_naming_preview_unknown_session_id_404(signing_key: bytes) -> None:
@@ -239,7 +241,8 @@ def test_job_naming_preview_unauthenticated_reads_as_guest(signing_key: bytes) -
     assert r.status_code == 404
 
 
-def test_job_naming_preview_no_session_409(signing_key: bytes) -> None:
+def test_job_naming_preview_no_session_is_unrouted_200(signing_key: bytes) -> None:
+    """Nothing routed is an ordinary state for a job awaiting review: 200, no paths."""
     db = FakeSession()
     _seed(db)
     db.rows["jobs"] = [
@@ -257,7 +260,26 @@ def test_job_naming_preview_no_session_409(signing_key: bytes) -> None:
     app, token = _make_app(signing_key, db)
     with TestClient(app) as client:
         r = client.get(f"/api/jobs/{_JOB_ID_2}/naming-preview", headers=_auth(token))
+    assert r.status_code == 200, r.text
+    assert r.json() == {
+        "routed": False,
+        "session_name": None,
+        "job_output_dir": "",
+        "job_output_name": "",
+        "items": [],
+    }
+
+
+def test_job_naming_preview_session_without_template_409_names_the_session(signing_key: bytes) -> None:
+    db = FakeSession()
+    _seed(db)
+    _seed_job(db)
+    db.rows["sessions"][0].output_path_template = ""
+    app, token = _make_app(signing_key, db)
+    with TestClient(app) as client:
+        r = client.get(f"/api/jobs/{_JOB_ID_1}/naming-preview", headers=_auth(token))
     assert r.status_code == 409
+    assert r.json()["detail"] == f"session {_SES_ID} has no output template"
 
 
 def test_job_naming_preview_with_transcode_preset(signing_key: bytes) -> None:
@@ -398,7 +420,7 @@ def test_naming_preview_split_and_job_fields(signing_key: bytes) -> None:
             status=JobStatus.IDENTIFIED,
             title="Battlestar",
             year=2004,
-            metadata_json={"season": "01"},
+            season=1,
             pending_session_id=_SES_ID_2,
         )
     ]
@@ -721,3 +743,171 @@ def test_naming_preview_422_when_optional_tokens_empty_the_path(signing_key: byt
         r = client.post("/api/naming/preview", json=body, headers=_auth(token))
     assert r.status_code == 422, r.text
     assert "empty" in r.json()["detail"]
+
+
+def test_validate_and_preview_take_a_scope(signing_key: bytes) -> None:
+    db = FakeSession()
+    _seed(db)
+    app, token = _make_app(signing_key, db)
+    body = {"template": "{title}/Other/{extra_title}.{ext}", "media_type": "movie", "has_transcode_preset": True}
+    with TestClient(app) as client:
+        assert client.post("/api/naming/validate", json=body, headers=_auth(token)).status_code == 422
+        assert (
+            client.post("/api/naming/validate", json={**body, "scope": "extra"}, headers=_auth(token)).status_code
+            == 200
+        )
+        preview = client.post("/api/naming/preview", json={**body, "scope": "extra"}, headers=_auth(token))
+    assert preview.json()["rendered"] == "Iron Man/Other/Theatrical Trailer.mkv"
+
+
+_PLEX_SUFFIXES = {
+    "trailer": "-trailer",
+    "featurette": "-featurette",
+    "deleted_scene": "-deleted",
+    "behind_the_scenes": "-behindthescenes",
+    "interview": "-interview",
+    "short": "-short",
+    "extra": "-other",
+}
+
+
+def test_extras_presets_end_every_suffix_template_with_plex_s_ending(signing_key: bytes) -> None:
+    db = FakeSession()
+    _seed(db)
+    app, token = _make_app(signing_key, db)
+    with TestClient(app) as client:
+        body = client.get("/api/naming/extras-presets", headers=_auth(token)).json()
+    for media, parent in (("movie", "{title} ({year?})"), ("tv", "{show} ({year?})")):
+        for role, suffix in _PLEX_SUFFIXES.items():
+            assert (
+                body[media]["transcode"]["suffix"][role]
+                == f"{parent}/{{extra_title}} - {{transcode_slug}}{suffix}.{{ext}}"
+            )
+            assert body[media]["rip_only"]["suffix"][role] == f"{parent}/{{extra_title}}{suffix}.mkv"
+
+
+def test_naming_validate_rejects_absolute_template(signing_key: bytes) -> None:
+    db = FakeSession()
+    _seed(db)
+    app, token = _make_app(signing_key, db)
+    body = {"template": "/{title}.{ext}", "media_type": "movie", "has_transcode_preset": True}
+    with TestClient(app) as client:
+        r = client.post("/api/naming/validate", json=body, headers=_auth(token))
+    assert r.status_code == 422
+    assert "media root" in r.json()["detail"]
+
+
+def test_naming_preview_rejects_variables_escaping_the_media_root(signing_key: bytes) -> None:
+    db = FakeSession()
+    _seed(db)
+    app, token = _make_app(signing_key, db)
+    body = {
+        "template": "{title}/{title}.{ext}",
+        "media_type": "movie",
+        "has_transcode_preset": True,
+        "variables": {"title": "../../etc"},
+    }
+    with TestClient(app) as client:
+        r = client.post("/api/naming/preview", json=body, headers=_auth(token))
+    assert r.status_code == 422
+    assert "media root" in r.json()["detail"]
+
+
+def test_job_naming_preview_refuses_a_bonus_title_tidied_into_a_parent_segment(signing_key: bytes) -> None:
+    """`..-{episode}` passes validation, but a bonus title (no episode) tidies it to `..`: the
+    preview refuses it with a 422, as the apply path does, instead of showing a `../` path."""
+    db = FakeSession()
+    _seed(db)
+    db.rows["transcode_presets"] = [
+        TranscodePreset(
+            id=_TPR_ID_2,
+            name="TV 1080p",
+            media_type=MediaType.TV,
+            is_builtin=True,
+            tool=TranscodeTool.HANDBRAKE,
+            container=ContainerFormat.MKV,
+            encoder="preset",
+        )
+    ]
+    db.rows["sessions"] = [
+        Session(
+            id=_SES_ID_2,
+            name="TV Plex",
+            media_type=MediaType.TV,
+            is_builtin=False,
+            rip_preset_id="rpr_x",
+            transcode_preset_id=_TPR_ID_2,
+            output_path_template="..-{episode}/{show} - S{season}E{episode}.{ext}",
+        )
+    ]
+    db.rows["jobs"] = [
+        Job(
+            id=_JOB_ID_3,
+            drive_id="drv_x",
+            disc_type=DiscType.BLURAY,
+            status=JobStatus.IDENTIFIED,
+            title="Show",
+            season=1,
+            pending_session_id=_SES_ID_2,
+        )
+    ]
+    db.rows["tracks"] = [
+        Track(
+            id=_TRK_ID_3,
+            job_id=_JOB_ID_3,
+            kind=TrackKind.VIDEO_TITLE,
+            index=1,
+            source_ref="1",
+            role=TrackRole.EXTRA,
+        )
+    ]
+    app, token = _make_app(signing_key, db)
+    with TestClient(app) as client:
+        r = client.get(f"/api/jobs/{_JOB_ID_3}/naming-preview", headers=_auth(token))
+    assert r.status_code == 422, r.text
+    assert "media root" in r.json()["detail"]
+
+
+def test_variables_for_extras_scope_add_extra_title_for_movies_and_tv_only(signing_key: bytes) -> None:
+    db = FakeSession()
+    _seed(db)
+    app, token = _make_app(signing_key, db)
+    with TestClient(app) as client:
+        main = client.get("/api/naming/variables", headers=_auth(token)).json()["variables"]
+        extra = client.get("/api/naming/variables", params={"scope": "extra"}, headers=_auth(token)).json()["variables"]
+    assert "extra_title" not in {v["token"] for v in main["movie"]}
+    assert set(extra) == {"movie", "tv"}
+    assert "extra_title" in {v["token"] for v in extra["movie"]}
+    assert "extra_title" in {v["token"] for v in extra["tv"]}
+
+
+def test_extras_presets_serve_folders_and_suffix_for_both_variants(signing_key: bytes) -> None:
+    db = FakeSession()
+    _seed(db)
+    app, token = _make_app(signing_key, db)
+    with TestClient(app) as client:
+        r = client.get("/api/naming/extras-presets", headers=_auth(token))
+    assert r.status_code == 200, r.text
+    body = r.json()
+    roles = {"trailer", "featurette", "deleted_scene", "behind_the_scenes", "interview", "short", "extra"}
+    assert set(body) == {"movie", "tv"}
+    for media in ("movie", "tv"):
+        for variant in ("transcode", "rip_only"):
+            assert set(body[media][variant]["folders"]) == roles
+            assert set(body[media][variant]["suffix"]) == roles
+    movie, tv = body["movie"], body["tv"]
+    assert movie["transcode"]["folders"]["trailer"] == (
+        "{title} ({year?})/Trailers/{extra_title} - {transcode_slug}.{ext}"
+    )
+    assert movie["transcode"]["suffix"]["trailer"] == (
+        "{title} ({year?})/{extra_title} - {transcode_slug}-trailer.{ext}"
+    )
+    assert movie["rip_only"]["suffix"]["deleted_scene"] == "{title} ({year?})/{extra_title}-deleted.mkv"
+    # A show's extras sit in the show folder, not in a season.
+    assert tv["transcode"]["folders"]["featurette"] == (
+        "{show} ({year?})/Featurettes/{extra_title} - {transcode_slug}.{ext}"
+    )
+    assert tv["transcode"]["suffix"]["featurette"] == (
+        "{show} ({year?})/{extra_title} - {transcode_slug}-featurette.{ext}"
+    )
+    assert tv["rip_only"]["folders"]["extra"] == "{show} ({year?})/Other/{extra_title}.mkv"

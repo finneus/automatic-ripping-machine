@@ -3,13 +3,14 @@ and releasing it again."""
 
 from __future__ import annotations
 
-from collections.abc import Callable, Collection, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from typing import Literal, NamedTuple
 
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import col, select
 
-from arm_common import Gpu, GpuStatus, TranscodePreset
+from arm_common import Gpu, TranscodePreset, TranscodeTask
+from arm_common.enums import TranscodeTool
 from arm_common.encoders import (
     VENDOR_RANK,
     EncoderSpec,
@@ -18,13 +19,17 @@ from arm_common.encoders import (
     gpu_could_serve,
     gpu_encoder_for,
     gpu_encoders_for_vendor,
+    gpu_is_eligible,
     vendor_supports_container,
 )
 from arm_common.handbrake_schema.effective import UnknownBasePreset
-from arm_common.handbrake_schema.reach import reachable_families
+from arm_common.handbrake_schema.family_bases import base_mismatch_issue
+from arm_common.handbrake_schema.reach import base_for_family, reachable_families, unserved_families
 from arm_common.handbrake_schema.types import HandbrakeSchema
 from arm_common.handbrake_schema.validate import validate_family
 from arm_common.schemas import HandbrakeSettings, SettingIssue
+
+from arm_backend.preset_views import has_handbrake_settings, needs_handbrake_engine, saved_mismatch
 
 
 class GpuAssignment(NamedTuple):
@@ -37,33 +42,33 @@ class GpuAssignment(NamedTuple):
     the task queued for a later tick (every eligible device busy or being
     probed, or a device still awaiting its first probe); `action="fail"`
     means the task can never run as configured and `reason` says why.
+    `fallback_reason` says why a GPU-capable (`any_<codec>`) preset spawns
+    on its `cpu_<codec>` encoder; None for every other assignment. `skipped`
+    holds the families the preset's settings ruled out for a spawning
+    `any_<codec>` claim, with their issues; None when none were.
     """
 
     gpu: Gpu | None
     encoder: EncoderSpec | None
     action: Literal["spawn", "queue", "fail"]
     reason: str | None = None
+    fallback_reason: str | None = None
+    skipped: Mapping[str, list[SettingIssue]] | None = None
 
 
 async def release_gpu_for_task(db: AsyncSession, task_id: str) -> None:
-    """Flip every GPU row claimed by this task back to AVAILABLE.
+    """Clear the task's device claim and pool, so it holds no slot.
 
-    Called from the transcoder router on complete/fail and from the
-    stale-claim sweep. Idempotent — a no-op if no GPU was claimed.
+    Called from the transcoder router on complete/fail, the stale-claim
+    sweep, and the dispatcher when a spawn never started
+    (`_revert_failed_claim`) or a spawned task never claimed
+    (`_recover_unclaimed_spawn`). Idempotent: a no-op if the task holds nothing.
     Caller is responsible for committing.
     """
-    gpus = (await db.execute(select(Gpu).where(col(Gpu.claimed_by_task_id) == task_id))).scalars().all()
-    for gpu in gpus:
-        gpu.status = GpuStatus.AVAILABLE
-        gpu.claimed_by_task_id = None
-
-
-async def gpu_claimed_task_ids(db: AsyncSession, task_ids: Collection[str]) -> set[str]:
-    """The ids among `task_ids` that a GPU row is claimed by."""
-    if not task_ids:
-        return set()
-    gpus = (await db.execute(select(Gpu).where(col(Gpu.claimed_by_task_id).in_(tuple(task_ids))))).scalars().all()
-    return {gpu.claimed_by_task_id for gpu in gpus if gpu.claimed_by_task_id is not None}
+    task = (await db.execute(select(TranscodeTask).where(col(TranscodeTask.id) == task_id))).scalar_one_or_none()
+    if task is not None:
+        task.gpu_id = None
+        task.pool = None
 
 
 WAITING_FOR_PROBE_REASON = "waiting for GPU probe"
@@ -100,24 +105,37 @@ def assignment_before_device_lookup(preset: TranscodePreset | None) -> GpuAssign
     return spec
 
 
-def has_handbrake_settings(preset: TranscodePreset) -> bool:
-    """Whether the preset carries any HandBrake setting (an empty dict or empty blocks count as none)."""
-    if not preset.handbrake_settings:
-        return False
-    return not HandbrakeSettings.model_validate(preset.handbrake_settings).is_empty()
-
-
 def invalid_families(schema: HandbrakeSchema | None, preset: TranscodePreset) -> dict[str, list[SettingIssue]]:
-    """The preset's reachable families its settings make invalid, in claim order, with their issues.
-    Empty with no schema loaded or no settings. Raises UnknownBasePreset for a bad `preset_ref`."""
-    if schema is None or not has_handbrake_settings(preset):
+    """The preset's reachable families it cannot run on, in claim order, with their issues: a family with no
+    base preset of its own encoder, or one its settings (checked against that family's base) make invalid.
+    When no family has such a base, each carries the one issue about the whole profile.
+    Empty with no schema loaded or for a preset that is not HandBrake. Raises UnknownBasePreset for a bad
+    `preset_ref`."""
+    if schema is None or preset.tool != TranscodeTool.HANDBRAKE:
         return {}
-    settings = HandbrakeSettings.model_validate(preset.handbrake_settings)
-    issues = {
-        family: validate_family(schema, family=family, preset_ref=preset.preset_ref, settings=settings)
-        for family in reachable_families(schema, preset.encoder, preset.preset_ref)
-    }
-    return {family: found for family, found in issues.items() if found}
+    families = reachable_families(schema, preset.encoder, preset.preset_ref, preset.family_bases)
+    mismatch = base_mismatch_issue(schema, preset.encoder, preset.preset_ref, preset.family_bases)
+    if mismatch is not None:
+        return {family: [saved_mismatch(mismatch)] for family in families}
+    has_settings = has_handbrake_settings(preset)
+    settings = HandbrakeSettings.model_validate(preset.handbrake_settings) if has_settings else None
+    unserved = set(unserved_families(schema, preset.encoder, preset.preset_ref, preset.family_bases))
+    found: dict[str, list[SettingIssue]] = {}
+    for family in families:
+        if family in unserved:
+            found[family] = [_no_base_issue(family)]
+        elif settings is not None:
+            base = base_for_family(preset.preset_ref, preset.family_bases, family)
+            issues = validate_family(schema, family=family, preset_ref=base, settings=settings)
+            if issues:
+                found[family] = issues
+    return found
+
+
+def _no_base_issue(family: str) -> SettingIssue:
+    return SettingIssue(
+        key=f"family_bases.{family}", code="no_base_for_family", message=f"no {family} base preset for this profile"
+    )
 
 
 def invalid_families_or_failure(
@@ -132,9 +150,11 @@ def invalid_families_or_failure(
 
 
 def invalid_settings_reason(invalid: Mapping[str, list[SettingIssue]]) -> str:
-    """The failure reason naming every invalid family and each of its issues."""
-    per_family = "; ".join(f"{family}: {issue_messages(issues)}" for family, issues in invalid.items())
-    return f"no valid encoder for this preset: {per_family}"
+    """The failure reason naming every invalid family and each of its issues, or the one issue they share."""
+    shared = next(iter(invalid.values()))
+    if shared[0].key == "preset_ref":
+        return f"no valid encoder for this preset: {issue_messages(shared)}"
+    return f"no valid encoder for this preset: {settings_issues(invalid)}"
 
 
 def issue_messages(issues: list[SettingIssue]) -> str:
@@ -157,9 +177,9 @@ def _runs_ffmpeg_engine(gpu: Gpu) -> bool:
 
 
 def exclude_ffmpeg_engine(gpus: list[Gpu], preset: TranscodePreset) -> list[Gpu]:
-    """Drop devices whose encoder runs the ffmpeg VAAPI engine when the preset has HandBrake settings,
-    which that engine cannot apply."""
-    if not has_handbrake_settings(preset):
+    """Drop devices whose encoder runs the ffmpeg VAAPI engine when the preset has settings that engine
+    cannot apply (`needs_handbrake_engine`)."""
+    if not needs_handbrake_engine(preset):
         return gpus
     return [g for g in gpus if not _runs_ffmpeg_engine(g)]
 
@@ -167,6 +187,26 @@ def exclude_ffmpeg_engine(gpus: list[Gpu], preset: TranscodePreset) -> list[Gpu]
 def exclude_invalid_families(gpus: list[Gpu], codec: str, invalid: Mapping[str, list[SettingIssue]]) -> list[Gpu]:
     """Drop devices whose encoder for `codec` is a family the claim-time check found invalid."""
     return [g for g in gpus if _family_for(g, codec) not in invalid]
+
+
+def usable_gpus(
+    gpus: Sequence[Gpu], preset: TranscodePreset, codec: str, invalid: Mapping[str, list[SettingIssue]]
+) -> list[Gpu]:
+    """The devices the preset does not rule out, for the apply gate and the claim alike: an engine that cannot
+    write its container (VAAPI and WebM) or apply its settings (the ffmpeg VAAPI engine), and the families
+    `invalid_families` found (none without a loaded schema)."""
+    writable = [g for g in gpus if vendor_supports_container(g.vendor, preset.container)]
+    return exclude_invalid_families(exclude_ffmpeg_engine(writable, preset), codec, invalid)
+
+
+def eligible_gpus(gpus: Sequence[Gpu], spec: EncoderSpec) -> list[Gpu]:
+    """The enabled, probed devices verified for the encoder's codec, of its vendor for a pinned one."""
+    return [g for g in gpus if gpu_is_eligible(g, str(spec.codec)) and (spec.kind == "any" or g.vendor == spec.vendor)]
+
+
+def exclude_without_ten_bit(gpus: list[Gpu], *, rule: Callable[[Gpu], bool]) -> list[Gpu]:
+    """Drop the devices `rule` flags as lacking the 10-bit encode the profile requires on them."""
+    return [g for g in gpus if not rule(g)]
 
 
 def _family_for(gpu: Gpu, codec: str) -> str | None:
@@ -208,16 +248,68 @@ def assignment_with_no_candidate(
         gpu=None,
         encoder=spec,
         action="fail",
-        reason=f"no enabled device has verified {spec.id}; re-probe or enable it in Settings > GPUs",
+        reason=f"no enabled device has verified {spec.id}; re-probe or enable it in Settings > Transcoding > Transcode GPUs",
     )
 
 
-def pick_free_gpu(candidates: list[Gpu]) -> Gpu | None:
-    """The best-ranked available device among `candidates`, or None."""
+def cpu_fallback_reason(
+    gpus: Sequence[Gpu], codec: str, preset: TranscodePreset, invalid: Mapping[str, list[SettingIssue]]
+) -> str:
+    """Why no device could take an `any_<codec>` preset, so it runs on the CPU.
+
+    `gpus` is every gpus row. Each rule the claim applies is checked in turn over the devices the
+    earlier ones kept, and the first that leaves none is the reason."""
+    enabled = [g for g in gpus if g.enabled]
+    if not enabled:
+        return "no GPU is enabled"
+    verified = [g for g in enabled if gpu_is_eligible(g, codec)]
+    if not verified:
+        unprobed = sorted(g.device_path for g in enabled if g.probed_at is None)
+        if unprobed:
+            return f"no enabled GPU has verified {codec} (never probed: {', '.join(unprobed)})"
+        return f"no enabled GPU has verified {codec}"
+    writable = [g for g in verified if vendor_supports_container(g.vendor, preset.container)]
+    if not writable:
+        return f"no GPU that verified {codec} can write {preset.container.value}"
+    if not exclude_ffmpeg_engine(writable, preset):
+        return "the profile's HandBrake settings cannot run on AMD VAAPI (ffmpeg engine)"
+    families = (_family_for(g, codec) for g in writable)
+    skipped = {family: invalid[family] for family in families if family is not None and family in invalid}
+    if skipped and all(issue.code == "no_base_for_family" for issues in skipped.values() for issue in issues):
+        return f"the profile has no base preset for {', '.join(skipped)}"
+    if skipped:
+        return f"the profile's settings are invalid for {settings_issues(skipped)}"
+    return "no GPU could run this profile"
+
+
+def settings_issues(invalid: Mapping[str, list[SettingIssue]]) -> str:
+    """`family: issue; issue` per family, families joined by `; `."""
+    return "; ".join(f"{family}: {issue_messages(issues)}" for family, issues in invalid.items())
+
+
+def record_assignment(task: TranscodeTask, preset: TranscodePreset | None, assignment: GpuAssignment) -> None:
+    """Write the claim outcome of a spawning task onto it: the resolved encoder (`preset` for a
+    HandBrake preset's own encoder; None for a preset that runs no video encoder, such as abcde),
+    the device path, and any CPU fallback reason."""
+    if assignment.encoder is not None:
+        task.encoder = assignment.encoder.id
+    elif preset is not None and preset.tool == TranscodeTool.HANDBRAKE:
+        task.encoder = preset.encoder
+    else:
+        task.encoder = None
+    task.encoder_device = assignment.gpu.device_path if assignment.gpu is not None else None
+    task.cpu_fallback_reason = assignment.fallback_reason
+
+
+def pick_free_gpu(candidates: list[Gpu], in_use: Mapping[str, int]) -> Gpu | None:
+    """The best-ranked device among `candidates` with room, or None.
+
+    `in_use` is the live claim count per device id; a device has room while its count is
+    below its `max_concurrent_tasks`. A device already over a lowered limit takes nothing new."""
     # Deterministic pick instead of row order: vendor rank, then device
     # path, so a mixed-vendor host always prefers the same silicon.
     free = sorted(
-        (g for g in candidates if g.status == GpuStatus.AVAILABLE),
+        (g for g in candidates if in_use.get(g.id, 0) < g.max_concurrent_tasks),
         key=lambda g: (VENDOR_RANK.get(g.vendor, 99), g.device_path),
     )
     return free[0] if free else None

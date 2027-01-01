@@ -7,9 +7,9 @@
 # created. No host changes are made (--no-host-changes).
 #
 # Run it on a host that has NO ARM v3 stack: the stack's container names and
-# its data volume are fixed (armv3-*, armv3_arm-data), so a drill beside a dev
-# stack or a real install would collide with it. The script refuses if it
-# finds either.
+# its volumes are fixed (armv3-*, armv3_arm-data, armv3_arm-makemkv), so a
+# drill beside a dev stack or a real install would collide with it. The script
+# refuses if it finds any of them.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -20,9 +20,9 @@ TAG="drill"
 # grep matches and exits early, which would skip this guard.
 containers="$(docker ps -a --format '{{.Names}}')"
 volumes="$(docker volume ls -q)"
-if grep -q '^armv3-' <<<"${containers}" || grep -qx 'armv3_arm-data' <<<"${volumes}"; then
-    echo "ERROR: an ARM v3 stack or its data volume already exists on this host." >&2
-    echo "       Run the drill on a host without one (bash devtools/setup-dev.sh down does not remove the volume)." >&2
+if grep -q '^armv3-' <<<"${containers}" || grep -qx -e 'armv3_arm-data' -e 'armv3_arm-makemkv' <<<"${volumes}"; then
+    echo "ERROR: an ARM v3 stack or one of its volumes already exists on this host." >&2
+    echo "       Run the drill on a host without one (bash devtools/setup-dev.sh down does not remove the volumes)." >&2
     exit 1
 fi
 
@@ -32,7 +32,7 @@ cleanup() {
     if [[ -x "${WORK}/arm/armctl" ]]; then
         "${WORK}/arm/armctl" down --force >/dev/null 2>&1 || true
     fi
-    docker volume rm armv3_arm-data >/dev/null 2>&1 || true
+    docker volume rm armv3_arm-data armv3_arm-makemkv >/dev/null 2>&1 || true
     # The database folder is written by the postgres container's user.
     docker run --rm -v "${WORK}:/w" postgres:18 sh -c 'rm -rf /w/arm' >/dev/null 2>&1 || true
     rm -rf "${WORK}"
@@ -64,6 +64,11 @@ echo "==> checks"
 test -f "${WORK}/arm/certs/arm-ca.crt"
 test "$(stat -c '%a' "${WORK}/arm/.armctl/.env")" = "600"
 grep -q '^ARM_TRANSCODE_CAPABLE=false$' "${WORK}/arm/.armctl/.env"
+# The certs folder the containers mount the CA from is this install's, and its
+# CA signed the backend certificate (the check a wrong ARM_HOST_CERTS_PATH fails).
+grep -qx "ARM_HOST_CERTS_PATH=${WORK}/arm/certs" "${WORK}/arm/.armctl/.env"
+if grep -q '^ARM_RIPPER_CERTS_PATH=' "${WORK}/arm/.armctl/.env"; then exit 1; fi
+openssl verify -CAfile "${WORK}/arm/certs/arm-ca.crt" "${WORK}/arm/certs/arm-backend.crt" >/dev/null
 
 echo "==> a second up, to exercise the backup and the ripper cleanup"
 "${WORK}/arm/armctl" up --no-pull

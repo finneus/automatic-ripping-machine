@@ -4,6 +4,7 @@ import { renderComponent, screen, fireEvent, cleanup, within } from '$lib/testin
 import type { JobStatus, JobView } from '$lib/types/api.gen';
 import JobActions from '../JobActions.svelte';
 import { createJob } from '../../../__fixtures__/job';
+import { setRemoveRawOnAbandon, setRemoveRawOnDelete } from '$lib/stores/config';
 
 // Behaviour pins for JobActions, beside JobActions.test.ts, written before
 // its three handlers share one helper. Abandon and Delete ask first through
@@ -16,10 +17,23 @@ vi.mock('$lib/api/jobs', () => ({
 	ripAgain: vi.fn(() => Promise.resolve({ started_job_id: null, armed: true }))
 }));
 
+vi.mock('$lib/api/identity', () => ({
+	reidentifyJob: vi.fn(() => Promise.resolve({}))
+}));
+
 import { abandonJob, deleteJob, ripAgain } from '$lib/api/jobs';
+import { reidentifyJob } from '$lib/api/identity';
+const mockReidentify = vi.mocked(reidentifyJob);
 const mockAbandon = vi.mocked(abandonJob);
 const mockDelete = vi.mocked(deleteJob);
 const mockRipAgain = vi.mocked(ripAgain);
+
+// The raw-files settings are module-level store state: each test starts with
+// both unknown, whatever an earlier test set.
+beforeEach(() => {
+	setRemoveRawOnDelete(null);
+	setRemoveRawOnAbandon(null);
+});
 
 const ALL_STATUSES: JobStatus[] = [
 	'created',
@@ -35,7 +49,7 @@ const ALL_STATUSES: JobStatus[] = [
 ];
 const RIP_AGAIN_STATUSES: JobStatus[] = ['ripped', 'ripped_partial', 'ripped_awaiting_identify'];
 
-// A ripped job that offers all three buttons.
+// A ripped job that offers all four buttons.
 function allButtonsJob(overrides: Partial<JobView> = {}): JobView {
 	const base = createJob({ status: 'ripped', ...overrides });
 	return { ...base, actions: { ...base.actions, can_abandon: true, can_delete: true } };
@@ -66,7 +80,7 @@ type Case = {
 	label: string;
 	busy: string;
 	click: string;
-	api: typeof mockAbandon | typeof mockDelete | typeof mockRipAgain;
+	api: typeof mockAbandon | typeof mockDelete | typeof mockRipAgain | typeof mockReidentify;
 	success: string;
 	fallback: string;
 	confirmText: ((label: string) => string) | null;
@@ -81,7 +95,8 @@ const CASES: Case[] = [
 		api: mockAbandon,
 		success: 'Job abandoned',
 		fallback: 'Failed to abandon',
-		confirmText: (l) => `Abandon job "${l}"?`
+		confirmText: (l) =>
+			`Abandon job "${l}"? Any partial rip in the raw folder is removed too, unless Settings > Ripping > Raw files says to keep it.`
 	},
 	{
 		name: 'rip again',
@@ -101,7 +116,21 @@ const CASES: Case[] = [
 		api: mockDelete,
 		success: 'Job deleted',
 		fallback: 'Failed to delete',
-		confirmText: (l) => `Delete job "${l}"? This cannot be undone.`
+		// The raw-files setting is not hydrated here, so the dialog words it
+		// conditionally; the on/off wording is pinned further down.
+		confirmText: (l) =>
+			`Delete job "${l}"? The raw rip folder is removed too, unless Settings > Ripping > Raw files says to keep it. This cannot be undone.`
+	},
+	{
+		name: 're-identify',
+		label: 'Re-identify',
+		busy: 'Identifying...',
+		click: 'Re-identify',
+		api: mockReidentify,
+		success: 'Identified again',
+		fallback: 'Failed to re-identify',
+		confirmText: (l) =>
+			`Identify "${l}" again from its disc scan? Titles, episodes and roles you set yourself stay unless you discard them.`
 	}
 ];
 
@@ -129,6 +158,7 @@ describe('JobActions branches', () => {
 		mockAbandon.mockImplementation(() => Promise.resolve(createJob()));
 		mockDelete.mockImplementation(() => Promise.resolve());
 		mockRipAgain.mockImplementation(() => Promise.resolve({ started_job_id: null, armed: true }));
+		mockReidentify.mockImplementation(() => Promise.resolve({}));
 		vi.useRealTimers();
 	});
 
@@ -162,7 +192,7 @@ describe('JobActions branches', () => {
 			renderComponent(JobActions, { props: { job: allButtonsJob() } });
 			await runCase(c);
 			expect(btn(c.busy)).toBeInTheDocument();
-			expect(allButtons()).toHaveLength(3);
+			expect(allButtons()).toHaveLength(4);
 			expect(allButtons().every((b) => b.disabled)).toBe(true);
 			expect(feedbackEl()).toBeNull();
 			pending.resolve(undefined as never);
@@ -349,8 +379,21 @@ describe('JobActions branches', () => {
 			expect(shown).toBe(RIP_AGAIN_STATUSES.includes(status));
 		});
 
+		it.each(ALL_STATUSES)('offers Re-identify for %s only while the job is in play', (status) => {
+			renderComponent(JobActions, { props: { job: createJob({ status }) } });
+			const shown = screen.queryByRole('button', { name: 'Re-identify' }) !== null;
+			expect(shown).toBe(status !== 'abandoned' && status !== 'failed');
+		});
+
+		it('disables Re-identify while the disc rips and says why', () => {
+			renderComponent(JobActions, { props: { job: createJob({ status: 'ripping' }) } });
+			const button = btn('Re-identify') as HTMLButtonElement;
+			expect(button.disabled).toBe(true);
+			expect(button).toHaveAttribute('title', 'Not while the disc is ripping');
+		});
+
 		it('renders nothing when no action is offered', () => {
-			const base = createJob({ status: 'ripping' });
+			const base = createJob({ status: 'failed' });
 			const job = {
 				...base,
 				actions: { ...base.actions, can_abandon: false, can_delete: false }
@@ -359,12 +402,85 @@ describe('JobActions branches', () => {
 			expect(screen.queryAllByRole('button')).toHaveLength(0);
 			expect(container.querySelector('.job-actions-row')).toBeNull();
 		});
+	});
+});
 
-		it('sets data-compact on every button', () => {
-			renderComponent(JobActions, { props: { job: allButtonsJob(), compact: true } });
-			const buttons = allButtons();
-			expect(buttons).toHaveLength(3);
-			for (const b of buttons) expect(b).toHaveAttribute('data-compact', 'true');
-		});
+describe('JobActions abandon confirm and the raw-files setting', () => {
+	afterEach(() => {
+		cleanup();
+	});
+
+	it.each([
+		[true, 'Any partial rip in the raw folder is removed too (Settings > Ripping > Raw files).'],
+		[false, 'Any partial rip in the raw folder is kept (Settings > Ripping > Raw files).']
+	])('remove_raw_on_abandon=%s says what happens to any partial rip', async (removeRaw, note) => {
+		setRemoveRawOnAbandon(removeRaw);
+		renderComponent(JobActions, { props: { job: allButtonsJob({ title: 'Alien' }) } });
+		await fireEvent.click(btn('Abandon'));
+		await tick();
+		expect(dialog()).toHaveTextContent(`Abandon job "Alien"? ${note}`);
+		await fireEvent.click(within(dialog()!).getByRole('button', { name: 'Abandon' }));
+		expect(mockAbandon).toHaveBeenLastCalledWith(expect.any(String), removeRaw);
+	});
+});
+
+describe('JobActions delete confirm and the raw-files setting', () => {
+	afterEach(() => {
+		cleanup();
+	});
+
+	it.each([
+		[true, 'The raw rip folder is removed too (Settings > Ripping > Raw files).'],
+		[false, 'The raw rip folder is kept (Settings > Ripping > Raw files).']
+	])('remove_raw_on_delete=%s says what happens to the raw rip folder', async (removeRaw, note) => {
+		setRemoveRawOnDelete(removeRaw);
+		renderComponent(JobActions, { props: { job: allButtonsJob({ title: 'Alien' }) } });
+		await fireEvent.click(btn('Delete'));
+		await tick();
+		expect(dialog()).toHaveTextContent(`Delete job "Alien"? ${note} This cannot be undone.`);
+		await fireEvent.click(within(dialog()!).getByRole('button', { name: 'Delete' }));
+		expect(mockDelete).toHaveBeenLastCalledWith(expect.any(String), removeRaw);
+	});
+});
+
+describe('JobActions re-identify option', () => {
+	afterEach(() => {
+		cleanup();
+		vi.clearAllMocks();
+	});
+
+	async function openDialog() {
+		renderComponent(JobActions, { props: { job: createJob({ id: 'job_9', status: 'awaiting_review' }) } });
+		await fireEvent.click(btn('Re-identify'));
+	}
+
+	it('keeps the operator edits unless "Discard my edits" is ticked', async () => {
+		await openDialog();
+		const box = within(dialog()!).getByRole('checkbox', { name: 'Discard my edits' }) as HTMLInputElement;
+		expect(box.checked).toBe(false);
+		await fireEvent.click(within(dialog()!).getByRole('button', { name: 'Re-identify' }));
+		expect(mockReidentify).toHaveBeenCalledWith('job_9', false);
+	});
+
+	it('posts discard_manual when the box is ticked, and a reopened dialog starts unticked', async () => {
+		await openDialog();
+		await fireEvent.click(within(dialog()!).getByRole('checkbox', { name: 'Discard my edits' }));
+		await fireEvent.click(within(dialog()!).getByRole('button', { name: 'Re-identify' }));
+		expect(mockReidentify).toHaveBeenCalledWith('job_9', true);
+		await fireEvent.click(btn('Re-identify'));
+		expect((within(dialog()!).getByRole('checkbox') as HTMLInputElement).checked).toBe(false);
+	});
+
+	it('shows the backend detail when re-identify is refused', async () => {
+		mockReidentify.mockRejectedValueOnce(new Error('job job_9 is ripping'));
+		await openDialog();
+		await fireEvent.click(within(dialog()!).getByRole('button', { name: 'Re-identify' }));
+		expect(await screen.findByText('job job_9 is ripping')).toHaveAttribute('data-tone', 'error');
+	});
+
+	it('the destructive dialogs carry no option', async () => {
+		renderComponent(JobActions, { props: { job: allButtonsJob() } });
+		await fireEvent.click(btn('Delete'));
+		expect(within(dialog()!).queryByRole('checkbox')).toBeNull();
 	});
 });

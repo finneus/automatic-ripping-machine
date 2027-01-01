@@ -50,7 +50,7 @@ beforeEach(() => {
 	mockFetch.mockReset();
 	mockDelete.mockReset();
 	mockBulk.mockReset();
-	Object.assign(features, { orphanFolders: true, transcoderCleanup: true });
+	(features as { maintenance: boolean }).maintenance = true;
 });
 
 describe('OrphanFoldersModal', () => {
@@ -60,7 +60,7 @@ describe('OrphanFoldersModal', () => {
 	});
 
 	it('renders nothing when maintenance is off, even if open', async () => {
-		Object.assign(features, { orphanFolders: false, transcoderCleanup: false });
+		(features as { maintenance: boolean }).maintenance = false;
 		const orphans = setup();
 		await openWith(orphans, listing());
 		expect(screen.queryByText('Orphan Folders')).toBeNull();

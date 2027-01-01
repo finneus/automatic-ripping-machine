@@ -35,12 +35,18 @@
 
 	const taskActions = new TranscodeTaskActions(() => transcodeJobs.load());
 
-	// The task whose delete waits on its confirm dialog, if any.
+	// The task whose delete or stop waits on its confirm dialog, if any.
 	let pendingDeleteId = $state<string | null>(null);
+	let pendingStopId = $state<string | null>(null);
 
 	function confirmDelete(id: string) {
 		pendingDeleteId = null;
 		taskActions.remove(id);
+	}
+
+	function confirmStop(id: string) {
+		pendingStopId = null;
+		taskActions.stop(id);
 	}
 
 	// Auto-refresh jobs when any are queued or in progress; when the queue
@@ -106,8 +112,7 @@
 			<!-- Runtime-disabled (capable, but turned off in Settings > Transcoding):
 		     content stays visible - drain semantics need the held queue visible. -->
 			<div class="alert alert-warning" role="status" data-testid="transcode-runtime-disabled-banner">
-				Transcoding is disabled. Queued encode tasks are held and resume when it is re-enabled; passthrough sessions
-				(plain moves into the library) still run.
+				Transcoding is disabled. Queued tasks are held and resume when it is re-enabled.
 			</div>
 		{/if}
 
@@ -162,6 +167,7 @@
 				totalTasks={s.total_tasks}
 				onretry={taskActions.retry}
 				ondelete={(id) => (pendingDeleteId = id)}
+				onstop={(id) => (pendingStopId = id)}
 			/>
 		</section>
 	</div>
@@ -177,6 +183,19 @@
 		variant="danger"
 		onconfirm={() => confirmDelete(id)}
 		oncancel={() => (pendingDeleteId = null)}
+	/>
+{/if}
+
+{#if pendingStopId}
+	{@const id = pendingStopId}
+	<ConfirmDialog
+		open
+		title="Stop transcode task"
+		message="Stop this transcode task? It stays in the list as cancelled and can be retried."
+		confirmLabel="Stop"
+		variant="danger"
+		onconfirm={() => confirmStop(id)}
+		oncancel={() => (pendingStopId = null)}
 	/>
 {/if}
 

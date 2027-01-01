@@ -141,6 +141,29 @@ If the address is missing (the host's IP changed after install), run
 current one lacks and restarts the UI with it. If the address is still missing
 afterwards, run `armctl down`, then `armctl install`.
 
+## Transcoders fail TLS verification, or the installer stops on the certificate settings
+
+Rippers and local transcoders mount the install's own CA from the folders
+`ARM_HOST_CERTS_PATH` and (when set) `ARM_RIPPER_CERTS_PATH` name in `.env`.
+If those point at another install's folder (an old stack, a moved prefix),
+every spawned transcoder fails its TLS handshake against the Backend.
+
+- **On a re-run, the installer offers to fix it.** When the existing `.env`
+  names a folder other than this install's certs folder, `armctl install` says
+  so and asks whether to keep the values; an unattended run (or `--yes`)
+  points them at this install's folder. After writing `.env` it checks the
+  folders hold `arm-ca.crt`, that this CA signed the backend certificate
+  beside it, and that rippers and local transcoders share one folder. A kept
+  wrong value only warns; otherwise the install stops with the problem named,
+  so fix the setting and run the installer again.
+- **The Backend checks it too.** At startup, and before each encode spawn, it
+  reads the CA a transcoder would mount (through a throwaway container of the
+  transcode image) and compares it with its own. On a mismatch the
+  Diagnostics page's transcoder check names both CAs, encode spawns are held,
+  and the log says so; differing ripper and transcoder folders show as a
+  warning. Point the settings at this install's certs folder and run
+  `armctl up` so the containers pick up the change.
+
 ## "Password change required" / everything returns 403
 
 That's expected on a brand-new install: log in as `admin` / `admin`, set a new
@@ -188,26 +211,6 @@ not a broken stack.
 
 `App key incorrect`, `MSG:5021 application version too old`, or Blu-rays failing
 while DVDs work — all covered on the [MakeMKV](MakeMKV) page.
-
-## A rip takes longer than expected
-
-Every DVD or Blu-ray rip ends its job log with one `rip timing:` line (event `rip.timing`). It splits the rip into
-the parts that can be slow:
-
-```
-rip timing: disc open after 20 s; wrote 56.1 GB in 39.8 min (23.5 MB/s); title 4 56.1 GB in 39.5 min (23.6 MB/s); hash tail 6.1 min
-```
-
-- **disc open after:** the time from starting MakeMKV to its first progress. It covers reading the disc's structure
-  and, on a UHD, fetching its key. Minutes here point at the drive or at MakeMKV's key setup.
-- **wrote … (MB/s):** the drive's read rate. A UHD drive usually reaches 20–25 MB/s; much less points at the drive,
-  its connection or a damaged disc.
-- **title …:** each title written, with its own time when MakeMKV finished it during the rip. More titles than you
-  kept means more read time; see the rip preset's track selection.
-- **hash tail:** the time the job waited for the last file's SHA-256 after the rip. Turn hashing off in Settings when
-  you don't need it.
-
-Quote this line when you report a slow rip.
 
 ## The image pull returns 404
 

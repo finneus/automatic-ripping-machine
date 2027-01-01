@@ -1,9 +1,12 @@
+from enum import Enum
+from typing import get_args
+
 from arm_common import Config
-from arm_common.config_metadata import CONFIG_FIELD_META, ConfigFieldMeta
+from arm_common.config_metadata import CONFIG_FIELD_META, PROVIDER_CHOICES, ConfigFieldMeta
 from arm_common.schemas import ConfigUpdateRequest, ConfigView
 
 _VALID_TIERS = {"secret", "operator", "infra"}
-_VALID_TYPES = {"string", "bool", "int", "enum", "string[]", "ranked"}
+_VALID_TYPES = {"string", "bool", "int", "enum", "string[]", "ranked", "provider_settings", "languages"}
 
 
 def _by_key() -> dict[str, ConfigFieldMeta]:
@@ -23,20 +26,9 @@ def test_registry_entries_are_well_formed():
         assert (m.enum_values is not None) == (m.type in {"enum", "ranked"}), m.key
 
 
-# musicbrainz_user_agent is intentionally absent from CONFIG_FIELD_META (the UI
-# does not render it — the backend hardcodes MUSICBRAINZ_USER_AGENT next to
-# its use). It stays on ConfigUpdateRequest/ConfigView because dropping it would
-# be a wire (OpenAPI) change; the field is simply dormant.
-# See packages/arm_common/arm_common/config_metadata.py.
-_DORMANT_EDITABLE_FIELDS = {"musicbrainz_user_agent"}
-
-
 def test_every_editable_config_field_has_metadata():
     meta = _by_key()
     for field in ConfigUpdateRequest.model_fields:
-        if field in _DORMANT_EDITABLE_FIELDS:
-            assert field not in meta, f"{field} is marked dormant but still in CONFIG_FIELD_META"
-            continue
         assert field in meta, f"{field} editable but missing from CONFIG_FIELD_META"
         assert meta[field].tier in {"operator", "secret"}, field
         assert meta[field].editable is True, field
@@ -72,6 +64,38 @@ def test_enum_labels_cover_exactly_the_enum_values() -> None:
             assert set(m.enum_labels) == set(m.enum_values or []), m.key
 
 
+def _enum_type(annotation: object) -> type[Enum] | None:
+    """The Enum class a field annotation carries (unwrapping `X | None`), else None."""
+    for candidate in (annotation, *get_args(annotation)):
+        if isinstance(candidate, type) and issubclass(candidate, Enum):
+            return candidate
+    return None
+
+
+def test_enum_backed_choices_list_exactly_the_enum_members() -> None:
+    # Every enum/ranked field whose wire type is an Enum offers exactly that
+    # enum's members, in declaration order, so a new member can't go unoffered.
+    checked = set()
+    for m in CONFIG_FIELD_META:
+        if m.enum_values is None:
+            continue
+        enum_cls = _enum_type(ConfigUpdateRequest.model_fields[m.key].annotation)
+        if enum_cls is None:
+            continue
+        assert m.enum_values == [member.value for member in enum_cls], m.key
+        checked.add(m.key)
+    assert checked == {
+        "on_previously_ripped",
+        "miss_media_type",
+        "miss_titles_kept",
+        "rip_method",
+        "transcode_deinterlace",
+        "transcode_hw_decode",
+        "transcode_ten_bit",
+        "transcode_language_lists",
+    }
+
+
 def test_enum_requires_names_real_secret_keys() -> None:
     secret_keys = {m.key for m in CONFIG_FIELD_META if m.tier == "secret"}
     for m in CONFIG_FIELD_META:
@@ -81,36 +105,41 @@ def test_enum_requires_names_real_secret_keys() -> None:
             assert set(m.enum_requires.values()) <= secret_keys, m.key
 
 
+_PROVIDER_FIELDS = (
+    "episode_sources",
+    "movie_sources",
+    "music_sources",
+    "search_provider_movie",
+    "search_provider_tv",
+    "search_provider_music",
+)
+
+
+def test_provider_fields_leave_their_choices_to_the_backend_registry() -> None:
+    by_key = {m.key: m for m in CONFIG_FIELD_META}
+    for key in _PROVIDER_FIELDS:
+        meta = by_key[key]
+        assert (meta.enum_values, meta.enum_labels, meta.enum_requires) == (PROVIDER_CHOICES, None, None), key
+
+
 def test_identity_settings_meta() -> None:
     by_key = {m.key: m for m in CONFIG_FIELD_META}
     eps = by_key["episode_sources"]
     assert (eps.group, eps.tier, eps.type, eps.editable) == ("Identification", "operator", "ranked", True)
-    assert eps.enum_values == ["tmdb", "tvmaze", "tvdb"]
-    assert eps.enum_labels == {"tmdb": "TMDb", "tvmaze": "TVmaze", "tvdb": "TVDB"}
-    assert eps.enum_requires == {"tmdb": "tmdb_api_key", "tvdb": "tvdb_api_key"}
     hints = by_key["disc_hint_sources"]
-    assert (hints.type, hints.enum_values) == ("ranked", ["bd_title", "label"])
-    assert hints.enum_labels == {"bd_title": "Blu-ray disc title", "label": "Disc volume label"}
+    assert (hints.type, hints.enum_values) == ("ranked", ["bd_title", "iso_name", "label"])
+    assert hints.enum_labels == {
+        "bd_title": "Blu-ray disc title",
+        "iso_name": "ISO file name",
+        "label": "Disc volume label",
+    }
     assert hints.enum_requires is None
     assert by_key["episode_match_tolerance_seconds"].type == "int"
     assert by_key["episode_auto_apply"].type == "bool"
     movies = by_key["movie_sources"]
     assert (movies.group, movies.tier, movies.type, movies.editable) == ("Identification", "operator", "ranked", True)
-    assert movies.enum_values == ["tmdb", "omdb"]
-    assert movies.enum_labels == {"tmdb": "TMDb", "omdb": "OMDb"}
-    assert movies.enum_requires == {"tmdb": "tmdb_api_key", "omdb": "omdb_api_key"}
-    music = by_key["music_sources"]
-    assert (music.type, music.enum_values, music.enum_requires) == ("ranked", ["musicbrainz"], None)
-    assert music.enum_labels == {"musicbrainz": "MusicBrainz"}
-    movie_sp = by_key["search_provider_movie"]
-    assert (movie_sp.type, movie_sp.enum_values) == ("enum", ["tmdb", "omdb"])
-    assert movie_sp.enum_requires == {"tmdb": "tmdb_api_key", "omdb": "omdb_api_key"}
-    tv_sp = by_key["search_provider_tv"]
-    assert (tv_sp.type, tv_sp.enum_values) == ("enum", ["tmdb", "omdb", "tvmaze", "tvdb"])
-    assert tv_sp.enum_labels == {"tmdb": "TMDb", "omdb": "OMDb", "tvmaze": "TVmaze", "tvdb": "TVDB"}
-    assert tv_sp.enum_requires == {"tmdb": "tmdb_api_key", "omdb": "omdb_api_key", "tvdb": "tvdb_api_key"}
-    music_sp = by_key["search_provider_music"]
-    assert (music_sp.type, music_sp.enum_values, music_sp.enum_requires) == ("enum", ["musicbrainz"], None)
+    assert by_key["music_sources"].type == "ranked"
+    assert [by_key[f"search_provider_{t}"].type for t in ("movie", "tv", "music")] == ["enum"] * 3
     for key, label in (
         ("movie_auto_apply", "Apply confident movie matches"),
         ("music_auto_apply", "Apply confident music matches"),
@@ -124,9 +153,12 @@ def test_identity_settings_meta() -> None:
     assert by_key["episode_auto_apply"].help == (
         "When off, a TV show match waits on the job page for you to confirm it and the disc is held with no "
         "countdown; every episode placement is then a guess too: still placed, shown amber, and it holds the "
-        "countdown. Ripping > Review first still holds every disc."
+        "countdown. Ripping › Review first still holds every disc."
     )
-    assert by_key["crc64service_enabled"].type == "bool"
+    for key in ("movie_auto_pick_best", "tv_auto_pick_best"):
+        meta = by_key[key]
+        assert (meta.type, meta.group, meta.editable) == ("bool", "Identification", True)
+        assert "score the same" in meta.help
     assert "metadata_provider" not in by_key
     # The wizard asks for the movie search provider, in the slot the removed
     # `metadata_provider` held; the rest are Settings-only.
@@ -136,35 +168,41 @@ def test_identity_settings_meta() -> None:
         "music_sources",
         "search_provider_tv",
         "search_provider_music",
-        "crc64service_enabled",
     ):
         assert by_key[key].setup_step is None, key
 
 
 def test_config_model_defaults_for_identity_settings() -> None:
     cfg = Config()
-    assert cfg.episode_sources == ["tmdb", "tvmaze", "tvdb"]
-    assert cfg.disc_hint_sources == ["bd_title", "label"]
+    # The provider lists hold nothing until saved: the backend resolves them from its registered providers.
+    assert cfg.episode_sources is None
+    assert cfg.disc_hint_sources == ["bd_title", "iso_name", "label"]
     assert cfg.episode_match_tolerance_seconds == 300
     assert cfg.episode_auto_apply is True
-    assert cfg.movie_sources == ["tmdb", "omdb"]
-    assert cfg.music_sources == ["musicbrainz"]
-    assert (cfg.search_provider_movie, cfg.search_provider_tv, cfg.search_provider_music) == (
-        "tmdb",
-        "tmdb",
-        "musicbrainz",
-    )
+    assert (cfg.movie_sources, cfg.music_sources) == (None, None)
+    assert (cfg.search_provider_movie, cfg.search_provider_tv, cfg.search_provider_music) == (None, None, None)
     assert cfg.movie_auto_apply is True
     assert cfg.music_auto_apply is True
-    assert cfg.crc64service_enabled is True
+    assert cfg.provider_settings == {}
     assert not hasattr(cfg, "metadata_provider")
-    assert Config().episode_sources is not cfg.episode_sources  # no shared mutable default
-    assert Config().movie_sources is not cfg.movie_sources
+    assert Config().disc_hint_sources is not cfg.disc_hint_sources  # no shared mutable default
 
 
 def test_iso_cap_meta() -> None:
     m = {x.key: x for x in CONFIG_FIELD_META}["max_parallel_iso_rips"]
     assert (m.group, m.tier, m.type, m.editable) == ("Ripping", "operator", "int", True)
+
+
+def test_transcode_concurrency_help_matches_the_settings_layout() -> None:
+    """The Transcode concurrency section shows these helps as the lane text,
+    and the setup step shows the ceiling's on its own."""
+    m = {x.key: x.help for x in CONFIG_FIELD_META}
+    assert m["max_parallel_transcodes"] == "This is the max that all encodes count against before queuing."
+    # Shown on the page it would point to, and beside the GPU lane in setup.
+    assert "Settings >" not in m["max_parallel_transcodes"]
+    assert m["max_parallel_cpu_transcodes"] == "Only applies to CPU only sessions or systems without GPUs."
+    assert m["max_parallel_audio_transcodes"] == "Maximum audio encodes."
+    assert not any("Settings > GPUs" in x.help for x in CONFIG_FIELD_META)
 
 
 def test_drive_defaults_optical() -> None:
@@ -174,6 +212,7 @@ def test_drive_defaults_optical() -> None:
     assert d.kind == "optical"
     assert d.source_kind is None
     assert d.source_path is None
+    assert d.scanning is False  # a row is not scanning until a heartbeat says so
 
 
 # --- First-run setup walkthrough tags ---
@@ -196,12 +235,8 @@ def test_setup_step_tagging_matches_spec() -> None:
         return [m.key for m in sorted(tagged, key=lambda m: m.setup_order or 0)]
 
     assert keys("makemkv") == ["makemkv_key", "community_keydb_enabled", "makemkv_sdf_enabled"]
-    assert keys("metadata") == [
-        "tmdb_api_key",
-        "omdb_api_key",
-        "tvdb_api_key",
-        "search_provider_movie",
-    ]
+    # The providers' API keys first (their settings), then the movie search provider.
+    assert keys("metadata") == ["provider_settings", "search_provider_movie"]
     assert keys("discs") == ["auto_rip_on_insert", "on_previously_ripped"]
     assert keys("transcoding") == ["transcode_enabled", "max_parallel_transcodes"]
 
@@ -216,11 +251,9 @@ def test_widgets_and_part_of() -> None:
             assert m.part_of in meta, m.key
 
 
-def test_signup_urls_on_metadata_keys() -> None:
-    meta = {m.key: m for m in CONFIG_FIELD_META}
-    assert meta["tmdb_api_key"].signup_url == "https://www.themoviedb.org/settings/api"
-    assert meta["omdb_api_key"].signup_url == "https://www.omdbapi.com/apikey.aspx"
-    assert meta["tvdb_api_key"].signup_url == "https://thetvdb.com/api-information"
+def test_provider_settings_are_one_entry_naming_no_provider() -> None:
+    meta = {m.key: m for m in CONFIG_FIELD_META}["provider_settings"]
+    assert (meta.group, meta.tier, meta.type, meta.editable) == ("Keys", "operator", "provider_settings", True)
 
 
 def test_setup_step_order() -> None:
@@ -241,19 +274,20 @@ def test_setup_step_order() -> None:
 
 def test_groups_split_identification_and_keys() -> None:
     by_key = {m.key: m for m in CONFIG_FIELD_META}
-    keys = {"tmdb_api_key", "omdb_api_key", "tvdb_api_key", "makemkv_key", "thediscdb_refresh_days"}
+    keys = {"provider_settings", "makemkv_key"}
     identification = {
         "search_provider_movie",
         "search_provider_tv",
         "search_provider_music",
-        "thediscdb_enabled",
-        "crc64service_enabled",
         "movie_sources",
         "episode_sources",
         "music_sources",
         "episode_match_tolerance_seconds",
         "movie_auto_apply",
         "episode_auto_apply",
+        "tv_auto_apply",
+        "movie_auto_pick_best",
+        "tv_auto_pick_best",
         "music_auto_apply",
         "disc_hint_sources",
     }

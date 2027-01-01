@@ -111,7 +111,7 @@ function orphans(...names: string[]): OrphanFoldersResponse {
 }
 
 beforeEach(() => {
-	Object.assign(features, { orphanFolders: true, transcoderCleanup: true });
+	(features as { maintenance: boolean }).maintenance = true;
 	setUrl('http://localhost/files');
 	setRole('admin');
 	dirs = {
@@ -379,6 +379,24 @@ describe('listing states', () => {
 		await selectRow('movie.mkv');
 		expect(screen.getByRole('button', { name: /^Move 1$/ })).toBeDisabled();
 		expect(screen.getByRole('button', { name: /^Delete 1$/ })).toBeDisabled();
+	});
+
+	it('explains the staging root is managed by ARM and disables its write controls', async () => {
+		mockFetchRoots.mockResolvedValue([
+			...defaultRoots,
+			{ key: 'STAGING', label: 'Staging', path: '/media/raw/.staging', writable: false }
+		]);
+		dirs['STAGING::'] = listing([file('t.mkv', { size: 1 })], { root: 'STAGING', readonly: true });
+		setUrl('http://localhost/files?root=STAGING');
+		await renderPage('t.mkv');
+		expect(screen.getByText(/Staging is managed by ARM/)).toBeInTheDocument();
+		expect(screen.queryByText(/read-only mount/)).not.toBeInTheDocument();
+		const toolbar = document.querySelector('.files-page-toolbar') as HTMLElement;
+		expect(within(toolbar).getByTitle('Managed by ARM')).toBeDisabled();
+		const rowButtons = within(row('t.mkv')).getAllByTitle('Managed by ARM');
+		expect(rowButtons).toHaveLength(3);
+		rowButtons.forEach((b) => expect(b).toBeDisabled());
+		expect(screen.queryByTitle('Read-only mount')).not.toBeInTheDocument();
 	});
 
 	it('shows no read-only banner on a writable mount', async () => {

@@ -87,9 +87,7 @@ describe('config store', () => {
 			json: async () => ({
 				transcode_capable: true,
 				transcode_enabled: true,
-				tmdb_api_key: '<hidden>',
-				omdb_api_key: null,
-				tvdb_api_key: ''
+				provider_settings: { tmdb: { api_key: '<hidden>' }, omdb: { api_key: null }, tvdb: { api_key: '' } }
 			})
 		}) as unknown as typeof fetch;
 
@@ -103,6 +101,72 @@ describe('config store', () => {
 
 		const { keyedSources, hydrateConfig } = await import('../config');
 		await hydrateConfig();
-		expect(get(keyedSources)).toEqual({ tmdb: true, omdb: true, tvdb: true });
+		// No provider named: each counts as keyed until the config says otherwise.
+		expect(get(keyedSources)).toEqual({});
+	});
+
+	it('removeRawOnDelete is null before hydration and follows setRemoveRawOnDelete', async () => {
+		const { removeRawOnDelete, setRemoveRawOnDelete } = await import('../config');
+		expect(get(removeRawOnDelete)).toBeNull();
+		setRemoveRawOnDelete(false);
+		expect(get(removeRawOnDelete)).toBe(false);
+		setRemoveRawOnDelete(true);
+		expect(get(removeRawOnDelete)).toBe(true);
+	});
+
+	it('hydrateConfig: removeRawOnDelete takes the config value', async () => {
+		globalThis.fetch = vi.fn().mockResolvedValueOnce({
+			ok: true,
+			json: async () => ({ transcode_capable: true, transcode_enabled: true, remove_raw_on_delete: false })
+		}) as unknown as typeof fetch;
+
+		const { removeRawOnDelete, hydrateConfig } = await import('../config');
+		await hydrateConfig();
+		expect(get(removeRawOnDelete)).toBe(false);
+	});
+
+	it('removeRawOnAbandon is null before hydration and follows setRemoveRawOnAbandon, null included', async () => {
+		const { removeRawOnAbandon, setRemoveRawOnAbandon } = await import('../config');
+		expect(get(removeRawOnAbandon)).toBeNull();
+		setRemoveRawOnAbandon(false);
+		expect(get(removeRawOnAbandon)).toBe(false);
+		setRemoveRawOnAbandon(null);
+		expect(get(removeRawOnAbandon)).toBeNull();
+	});
+
+	it('hydrateConfig: removeRawOnAbandon takes the config value', async () => {
+		globalThis.fetch = vi.fn().mockResolvedValueOnce({
+			ok: true,
+			json: async () => ({ transcode_capable: true, transcode_enabled: true, remove_raw_on_abandon: false })
+		}) as unknown as typeof fetch;
+
+		const { removeRawOnAbandon, hydrateConfig } = await import('../config');
+		await hydrateConfig();
+		expect(get(removeRawOnAbandon)).toBe(false);
+	});
+
+	it('hydrateConfig: removeRawOnDelete goes back to unknown (null) on fetch failure', async () => {
+		globalThis.fetch = vi.fn().mockRejectedValueOnce(new Error('network')) as unknown as typeof fetch;
+
+		const { removeRawOnDelete, removeRawOnAbandon, setRemoveRawOnDelete, setRemoveRawOnAbandon, hydrateConfig } =
+			await import('../config');
+		setRemoveRawOnDelete(true);
+		setRemoveRawOnAbandon(true);
+		await hydrateConfig();
+		expect(get(removeRawOnDelete)).toBeNull();
+		expect(get(removeRawOnAbandon)).toBeNull();
+	});
+
+	it('hydrateMetadataProviders fills the provider list, and on a failed fetch keeps it and says so', async () => {
+		const list = [{ id: 'tmdb', label: 'TMDb' }];
+		globalThis.fetch = vi.fn().mockResolvedValueOnce({ ok: true, json: async () => list }) as unknown as typeof fetch;
+		const { hydrateMetadataProviders } = await import('../config');
+		const providers = await import('../metadata-providers.svelte');
+		expect(await hydrateMetadataProviders()).toBe(true);
+		expect(providers.metadataProviders.list).toEqual(list);
+
+		globalThis.fetch = vi.fn().mockRejectedValueOnce(new Error('network')) as unknown as typeof fetch;
+		expect(await hydrateMetadataProviders()).toBe(false);
+		expect(providers.metadataProviders.list).toEqual(list);
 	});
 });

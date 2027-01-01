@@ -143,9 +143,6 @@ def _drive_default(db: FakeSession) -> None:
             auto_transcode_on_idle=True,
             auto_rip_on_insert=True,
             block_on_miss=True,
-            default_retention_policy=__import__(
-                "arm_common", fromlist=["RetentionPolicy"]
-            ).RetentionPolicy.PRUNE_AFTER_SESSION,
         )
     ]
 
@@ -343,7 +340,7 @@ async def test_evict_skips_application_deleted_before_cleanup() -> None:
 
     db.flush = flush_with_concurrent_delete  # type: ignore[method-assign]
 
-    await evict_colliding_tasks(db, [_COLLIDE_PATH], job_id=job.id)
+    await evict_colliding_tasks(db, {job.id: [_COLLIDE_PATH]})
 
     assert db.rows["transcode_tasks"] == []
     assert db.deleted == [task]
@@ -542,7 +539,7 @@ async def test_drain_survives_a_failed_job_reload_after_rollback(
     monkeypatch.setattr(db, "refresh", _raising_refresh)
 
     assert await sdx.drain_parked_applications_after_rip(db, job, CapturingHub()) == []  # type: ignore[arg-type]
-    assert "after a failed drain failed" in caplog.text
+    assert "after-rip: reloading job_id=" in caplog.text and "after a rollback failed" in caplog.text
 
 
 async def test_auto_apply_off_logs_the_routed_session_it_skipped(

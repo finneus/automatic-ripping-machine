@@ -28,7 +28,7 @@ vi.mock('$lib/features', async (importOriginal) => {
 });
 
 function setMaintenance(on: boolean) {
-	Object.assign(features, { orphanFolders: on, transcoderCleanup: on });
+	(features as { maintenance: boolean }).maintenance = on;
 }
 
 vi.mock('$app/stores', async () => {

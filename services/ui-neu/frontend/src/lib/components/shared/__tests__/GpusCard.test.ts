@@ -36,15 +36,16 @@ vi.mock('$lib/api/ws', () => ({
 }));
 
 import GpusCard from '../GpusCard.svelte';
+import GpusCardHarness from './GpusCardHarness.svelte';
 
 const qsv = {
 	id: 'gpu_1',
 	vendor: 'qsv',
 	device_path: '/dev/dri/renderD128',
 	encoder_kinds: ['h264', 'h265'],
-	status: 'available',
 	enabled: true,
-	claimed_by_task_id: null,
+	max_concurrent_tasks: 1,
+	active_task_ids: [],
 	last_seen_at: null,
 	probed_at: '2026-09-01T00:00:00Z',
 	probe_error: null
@@ -105,15 +106,69 @@ describe('GpusCard', () => {
 		await waitFor(() => expect(screen.getByText('vainfo exited 1')).toBeInTheDocument());
 	});
 
+	it('lists each failed encoder under the GPU with its label and reason', async () => {
+		mockFetchGpus.mockResolvedValue([{ ...qsv, probe_encoder_errors: { nvenc_av1: 'AV1 not supported' } }]);
+		render(GpusCard);
+		await waitFor(() => expect(screen.getByText('AV1: AV1 not supported')).toBeInTheDocument());
+		expect(screen.getByTestId('gpu-probe-failure-gpu_1-nvenc_av1')).toBeInTheDocument();
+	});
+
+	it('renders a 10-bit failure as a muted note and an 8-bit failure as an error', async () => {
+		mockFetchGpus.mockResolvedValue([
+			{ ...qsv, probe_encoder_errors: { nvenc_h265_10bit: 'no 10-bit', nvenc_av1: 'AV1 not supported' } }
+		]);
+		render(GpusCard);
+		await waitFor(() => expect(screen.getByTestId('gpu-probe-failure-gpu_1-nvenc_av1')).toBeInTheDocument());
+		const tenBit = screen.getByTestId('gpu-probe-failure-gpu_1-nvenc_h265_10bit');
+		expect(tenBit).toHaveClass('gpus-card-note');
+		expect(tenBit).not.toHaveClass('field-error');
+		expect(screen.getByTestId('gpu-probe-failure-gpu_1-nvenc_av1')).toHaveClass('field-error');
+	});
+
+	it('shows no failure line when no encoder failed', async () => {
+		mockFetchGpus.mockResolvedValue([{ ...qsv, probe_encoder_errors: {} }]);
+		render(GpusCard);
+		await waitFor(() => expect(screen.getByText('Quick Sync')).toBeInTheDocument());
+		expect(screen.queryByTestId(/gpu-probe-failure-/)).not.toBeInTheDocument();
+	});
+
+	it('shows no failure line for a GPU an older backend sends without encoder errors', async () => {
+		expect(qsv).not.toHaveProperty('probe_encoder_errors');
+		mockFetchGpus.mockResolvedValue([qsv]);
+		render(GpusCard);
+		await waitFor(() => expect(screen.getByText('Quick Sync')).toBeInTheDocument());
+		expect(screen.queryByTestId(/gpu-probe-failure-/)).not.toBeInTheDocument();
+	});
+
 	it('toggling calls updateGpu and applies the response', async () => {
 		mockFetchGpus.mockResolvedValue([qsv]);
 		mockUpdateGpu.mockResolvedValue({ ...qsv, enabled: false });
 		render(GpusCard);
 		await waitFor(() => expect(screen.getByRole('switch')).toBeInTheDocument());
 		await fireEvent.click(screen.getByRole('switch'));
-		await waitFor(() => expect(mockUpdateGpu).toHaveBeenCalledWith('gpu_1', false));
+		await waitFor(() => expect(mockUpdateGpu).toHaveBeenCalledWith('gpu_1', { enabled: false }));
 		await waitFor(() => expect(screen.getByText('disabled')).toBeInTheDocument());
 		expect(mockRefreshEncoders).toHaveBeenCalledTimes(1);
+	});
+
+	it('has no limit input: the card limits live in the concurrency section', async () => {
+		mockFetchGpus.mockResolvedValue([qsv]);
+		render(GpusCard);
+		await screen.findByTestId('gpu-row-gpu_1');
+		expect(screen.queryByRole('button', { name: /Edit/ })).toBeNull();
+		expect(screen.queryByRole('spinbutton')).toBeNull();
+	});
+
+	it('is the deep-link target for the GPU list', async () => {
+		mockFetchGpus.mockResolvedValue([qsv]);
+		render(GpusCard);
+		expect(await screen.findByTestId('gpus-card')).toHaveAttribute('id', 'setting-gpus');
+	});
+
+	it('shows the plain numbers when a limit was lowered under running work', async () => {
+		mockFetchGpus.mockResolvedValue([{ ...qsv, max_concurrent_tasks: 2, active_task_ids: ['t-1', 't-2', 't-3'] }]);
+		render(GpusCard);
+		await waitFor(() => expect(screen.getByText('3 / 2 in use')).toBeInTheDocument());
 	});
 
 	it('a failed toggle does not refresh encoder availability', async () => {
@@ -126,13 +181,13 @@ describe('GpusCard', () => {
 		expect(mockRefreshEncoders).not.toHaveBeenCalled();
 	});
 
-	it('the footer says rows come from discovery and encoders from a per-device probe', async () => {
+	it('the footer says where rows come from and points the card limits at Transcode concurrency', async () => {
 		mockFetchGpus.mockResolvedValue([qsv]);
 		render(GpusCard);
 		await waitFor(() =>
-			expect(
-				screen.getByText(/Rows come from device discovery; each device's encoders are verified by a per-device probe\./)
-			).toBeInTheDocument()
+			expect(screen.getByTestId('gpus-card-footnote')).toHaveTextContent(
+				"Rows come from device discovery, and each card's encoders are verified by a per-card probe. Re-probe verifies one card without restarting the backend. How many encodes each card runs at once is set under Transcode concurrency."
+			)
 		);
 	});
 
@@ -247,14 +302,17 @@ describe('GpusCard', () => {
 			expect(empty).not.toHaveTextContent('CPU');
 		});
 
-		it('reports the loaded list and every change to it', async () => {
-			mockFetchGpus.mockResolvedValue([qsv]);
+		it('binds its loaded flag and its list, again after every change to the list', async () => {
+			let resolve: (v: unknown[]) => void = () => {};
+			mockFetchGpus.mockReturnValue(new Promise((r) => (resolve = r)));
 			mockUpdateGpu.mockResolvedValue({ ...qsv, enabled: false });
-			const ongpus = vi.fn();
-			render(GpusCard, { props: { ongpus } });
-			await waitFor(() => expect(ongpus).toHaveBeenLastCalledWith([qsv]));
+			render(GpusCardHarness);
+			const bound = screen.getByTestId('harness-bound');
+			expect(bound).toHaveTextContent('loading:');
+			resolve([qsv]);
+			await waitFor(() => expect(bound).toHaveTextContent(`loaded: ${qsv.id}=true`));
 			await fireEvent.click(screen.getByRole('switch'));
-			await waitFor(() => expect(ongpus).toHaveBeenLastCalledWith([{ ...qsv, enabled: false }]));
+			await waitFor(() => expect(bound).toHaveTextContent(`loaded: ${qsv.id}=false`));
 		});
 
 		it('lists verified encoders as available chips', async () => {

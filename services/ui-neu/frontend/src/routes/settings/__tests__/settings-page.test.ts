@@ -1,13 +1,24 @@
-import { describe, it, expect, vi, afterEach } from 'vitest';
-import { renderComponent, screen, cleanup, waitFor, fireEvent } from '$lib/testing/render';
+import { describe, it, expect, vi, afterEach, beforeEach } from 'vitest';
+import { renderComponent, screen, cleanup, waitFor, fireEvent, within } from '$lib/testing/render';
 import SettingsPage from '../+page.svelte';
 import { fetchSettings } from '$lib/api/settings';
 import { fetchDrives, fetchDriveDiagnostic } from '$lib/api/drives';
 import { fetchGpus } from '$lib/api/gpus';
 import { get } from 'svelte/store';
-import { setTranscoderEnabled, setTranscodeRuntimeEnabled, transcodeRuntimeEnabled } from '$lib/stores/config';
+import {
+	removeRawOnAbandon,
+	removeRawOnDelete,
+	setRemoveRawOnAbandon,
+	setRemoveRawOnDelete,
+	setTranscoderEnabled,
+	setTranscodeRuntimeEnabled,
+	transcodeRuntimeEnabled
+} from '$lib/stores/config';
 import type { DriveView } from '$lib/types/api.gen';
 import { IDENTITY_METAS, IDENTITY_DEFAULTS } from '$lib/__fixtures__/identity-metas';
+import slimSchema from '$lib/handbrake/__tests__/fixtures/slim-schema.json';
+import { handbrakeSchema } from '$lib/stores/handbrake-schema.svelte';
+import { stopEncoderEvents } from '$lib/stores/encoders.svelte';
 
 function drive(over: Partial<DriveView> = {}): DriveView {
 	return {
@@ -24,6 +35,7 @@ function drive(over: Partial<DriveView> = {}): DriveView {
 		drive_mode: null,
 		uhd_capable: null,
 		prescan_timeout: null,
+		scan_idle_timeout_seconds: null,
 		created_at: null,
 		updated_at: null,
 		lifecycle: 'enrolled',
@@ -74,7 +86,7 @@ const mockSchema = {
 			name: 'Keys',
 			fields: [
 				{
-					key: 'tmdb_api_key',
+					key: 'provider_settings.tmdb.api_key',
 					group: 'Keys',
 					tier: 'secret',
 					label: 'TMDb API key',
@@ -115,6 +127,26 @@ const mockSchema = {
 					label: 'Minimum title length (seconds)',
 					help: 'Titles shorter than this are not listed or ripped.',
 					type: 'int',
+					editable: true,
+					enum_values: null
+				},
+				{
+					key: 'remove_raw_on_abandon',
+					group: 'Ripping',
+					tier: 'operator',
+					label: 'Remove raw files when a job is abandoned',
+					help: '',
+					type: 'bool',
+					editable: true,
+					enum_values: null
+				},
+				{
+					key: 'remove_raw_on_delete',
+					group: 'Ripping',
+					tier: 'operator',
+					label: 'Remove raw files when a job is deleted',
+					help: '',
+					type: 'bool',
 					editable: true,
 					enum_values: null
 				}
@@ -215,10 +247,12 @@ const mockSchema = {
 
 const mockConfig = {
 	search_provider_movie: 'omdb',
-	tmdb_api_key: '<hidden>',
+	provider_settings: { tmdb: { api_key: '<hidden>' } },
 	auto_rip_on_insert: true,
 	block_on_miss: true,
 	min_title_length_seconds: 120,
+	remove_raw_on_delete: true,
+	remove_raw_on_abandon: true,
 	// The column's real default: a ripper-only box still has it true, so the
 	// not-capable branch must render the locked toggle off regardless.
 	transcode_enabled: true,
@@ -285,6 +319,16 @@ vi.mock('$lib/api/transcode-presets', () => ({
 	updateTranscodePreset: vi.fn(),
 	deleteTranscodePreset: vi.fn()
 }));
+
+// The transcode profile editor loads the HandBrake schema and the encoder list, and its encoders
+// store follows transcode.events: keep jsdom off the network and off a real socket.
+vi.mock('$lib/api/handbrake-schema', () => ({
+	fetchHandbrakeSchema: vi.fn().mockRejectedValue(new Error('No HandBrake schema loaded yet')),
+	fetchBuiltinPreset: vi.fn(),
+	refreshHandbrakeSchema: vi.fn()
+}));
+vi.mock('$lib/api/encoders', () => ({ fetchEncoders: vi.fn(() => Promise.resolve([])) }));
+vi.mock('$lib/api/ws', () => ({ wsClient: { start: vi.fn(), subscribe: vi.fn(() => () => {}) } }));
 
 vi.mock('$lib/api/themes', () => ({
 	uploadTheme: vi.fn(() => Promise.resolve()),
@@ -399,6 +443,13 @@ vi.mock('$lib/stores/polling', async () => {
 	};
 });
 
+// The raw-files settings are module-level store state: each test starts with
+// both unknown, whatever an earlier test set.
+beforeEach(() => {
+	setRemoveRawOnDelete(null);
+	setRemoveRawOnAbandon(null);
+});
+
 describe('Settings Page', () => {
 	afterEach(() => {
 		cleanup();
@@ -476,7 +527,7 @@ describe('Settings Page', () => {
 			expect(screen.getByRole('tab', { name: 'Identification' })).toHaveAttribute('aria-selected', 'true');
 		});
 
-		it.each(['#Keys/tmdb_api_key', '#Metadata/tmdb_api_key'])(
+		it.each(['#Keys/provider_settings.tmdb.api_key', '#Metadata/provider_settings.tmdb.api_key'])(
 			'deep-links %s to the field on the Keys tab: scrolls, focuses and highlights it',
 			async (hash) => {
 				window.location.hash = hash;
@@ -488,7 +539,9 @@ describe('Settings Page', () => {
 				});
 				expect(screen.getByRole('tab', { name: 'API Keys' })).toHaveAttribute('aria-selected', 'true');
 				expect(scrollIntoView).toHaveBeenCalled();
-				expect(screen.getByTestId('setting-tmdb_api_key').className).toContain('settings-field-highlight');
+				expect(screen.getByTestId('setting-provider_settings.tmdb.api_key').className).toContain(
+					'settings-field-highlight'
+				);
 			}
 		);
 
@@ -496,13 +549,13 @@ describe('Settings Page', () => {
 			window.location.hash = '#Keys/makemkv_key';
 			Element.prototype.scrollIntoView = vi.fn();
 			vi.mocked(fetchSettings).mockResolvedValueOnce({
-				config: { ...mockConfig, makemkv_key: '', tmdb_api_key: '' },
+				config: { ...mockConfig, makemkv_key: '', provider_settings: { tmdb: { api_key: '' } } },
 				schema: {
 					groups: [
 						mockSchema.groups[0],
 						{
 							name: 'Keys',
-							fields: ['tmdb_api_key', 'makemkv_key'].map((key) => ({
+							fields: ['provider_settings.tmdb.api_key', 'makemkv_key'].map((key) => ({
 								key,
 								group: 'Keys',
 								tier: 'secret',
@@ -538,6 +591,41 @@ describe('Settings Page', () => {
 			await renderAndWait();
 			await fireEvent.click(screen.getByRole('tab', { name: 'Ripping' }));
 			await waitFor(() => expect(screen.getByRole('checkbox', { name: /auto-rip on insert/i })).toBeInTheDocument());
+		});
+
+		it("saving the Ripping tab refreshes the delete dialogs' raw-files setting", async () => {
+			const { saveArmConfig } = await import('$lib/api/settings');
+			vi.mocked(saveArmConfig).mockClear();
+			setRemoveRawOnDelete(true);
+			await renderAndOpenTab('Ripping');
+			await fireEvent.click(await screen.findByRole('checkbox', { name: /remove raw files when a job is deleted/i }));
+			await fireEvent.click(screen.getByRole('button', { name: /^save/i }));
+			await waitFor(() => expect(vi.mocked(saveArmConfig)).toHaveBeenCalledWith({ remove_raw_on_delete: false }));
+			await waitFor(() => expect(get(removeRawOnDelete)).toBe(false));
+		});
+
+		it("saving the Ripping tab refreshes the abandon dialogs' raw-files setting", async () => {
+			const { saveArmConfig } = await import('$lib/api/settings');
+			vi.mocked(saveArmConfig).mockClear();
+			setRemoveRawOnAbandon(true);
+			await renderAndOpenTab('Ripping');
+			await fireEvent.click(await screen.findByRole('checkbox', { name: /remove raw files when a job is abandoned/i }));
+			await fireEvent.click(screen.getByRole('button', { name: /^save/i }));
+			await waitFor(() => expect(vi.mocked(saveArmConfig)).toHaveBeenCalledWith({ remove_raw_on_abandon: false }));
+			await waitFor(() => expect(get(removeRawOnAbandon)).toBe(false));
+			expect(get(removeRawOnDelete)).toBeNull();
+		});
+
+		it('a Ripping save without either raw-files key leaves both settings alone', async () => {
+			const { saveArmConfig } = await import('$lib/api/settings');
+			vi.mocked(saveArmConfig).mockClear();
+			setRemoveRawOnDelete(true);
+			await renderAndOpenTab('Ripping');
+			await fireEvent.click(await screen.findByRole('checkbox', { name: /auto-rip on insert/i }));
+			await fireEvent.click(screen.getByRole('button', { name: /^save/i }));
+			await waitFor(() => expect(vi.mocked(saveArmConfig)).toHaveBeenCalledWith({ auto_rip_on_insert: false }));
+			expect(get(removeRawOnDelete)).toBe(true);
+			expect(get(removeRawOnAbandon)).toBeNull();
 		});
 
 		it('renders the minimum title length on the Ripping tab', async () => {
@@ -665,6 +753,47 @@ describe('Settings Page', () => {
 			await waitFor(() => expect(vi.mocked(saveArmConfig)).toHaveBeenCalledWith({ notifications_enabled: true }));
 			// the channels UI appears immediately (optimistic) without a Save action
 			await waitFor(() => expect(screen.getByText('Family Discord')).toBeInTheDocument());
+		});
+
+		it('saves the Notifications event history and folds the saved value back into the page', async () => {
+			const { saveArmConfig } = await import('$lib/api/settings');
+			vi.mocked(saveArmConfig).mockClear();
+			const groups = mockSchema.groups.map((g) =>
+				g.name === 'Notifications'
+					? {
+							...g,
+							fields: [
+								...g.fields,
+								{
+									key: 'event_retention_days',
+									group: 'Notifications',
+									tier: 'operator',
+									label: 'Keep events for (days)',
+									help: '',
+									type: 'int',
+									editable: true,
+									enum_values: null
+								}
+							]
+						}
+					: g
+			);
+			vi.mocked(fetchSettings).mockResolvedValueOnce({
+				config: { ...mockConfig, event_retention_days: 30 },
+				schema: { groups },
+				infra: { RAW_ROOT: '/raw' },
+				arm_config: {},
+				transcoder_config: null
+			} as never);
+			await renderAndOpenTab('Notifications');
+			const field = await screen.findByLabelText('Keep events for (days)');
+			await fireEvent.input(field, { target: { value: '7' } });
+			await fireEvent.click(screen.getByRole('button', { name: /^save/i }));
+			await waitFor(() => expect(vi.mocked(saveArmConfig)).toHaveBeenCalledWith({ event_retention_days: 7 }));
+			// The tab remounts from the page's config, so 7 shows only if the page folded the save in.
+			await fireEvent.click(screen.getAllByText('Drives')[0]);
+			await fireEvent.click(screen.getAllByText('Notifications')[0]);
+			await waitFor(() => expect(screen.getByLabelText('Keep events for (days)')).toHaveValue(7));
 		});
 
 		it('renders drives tab with collapsible diagnostics toggle', async () => {
@@ -843,13 +972,18 @@ describe('Settings Page', () => {
 		});
 	});
 
-	// The Identity card's TVDB source needs `tvdb_api_key`, which lives on the
+	// The Identity card's TVDB source needs TVDB's API key, which lives on the
 	// Keys tab: the chip deep link and the way back must keep unsaved edits, and
 	// a key saved on Keys must clear the chip on Identification.
 	describe('Identification and Keys across tabs', () => {
 		function withIdentitySchema() {
 			vi.mocked(fetchSettings).mockResolvedValueOnce({
-				config: { ...mockConfig, ...IDENTITY_DEFAULTS, episode_sources: ['tmdb', 'tvmaze'], tvdb_api_key: '' },
+				config: {
+					...mockConfig,
+					...IDENTITY_DEFAULTS,
+					episode_sources: ['tmdb', 'tvmaze'],
+					provider_settings: { tvdb: { api_key: '' } }
+				},
 				schema: {
 					groups: [
 						{ name: 'Identification', fields: IDENTITY_METAS },
@@ -857,7 +991,7 @@ describe('Settings Page', () => {
 							name: 'Keys',
 							fields: [
 								{
-									key: 'tvdb_api_key',
+									key: 'provider_settings.tvdb.api_key',
 									group: 'Keys',
 									tier: 'secret',
 									label: 'TVDB API key',
@@ -904,7 +1038,9 @@ describe('Settings Page', () => {
 			await fireEvent.click(tab('API Keys'));
 			await fireEvent.input(screen.getByLabelText(/^tvdb api key$/i), { target: { value: 'k-123' } });
 			await fireEvent.click(screen.getByRole('button', { name: /^save/i }));
-			await waitFor(() => expect(vi.mocked(saveArmConfig)).toHaveBeenCalledWith({ tvdb_api_key: 'k-123' }));
+			await waitFor(() =>
+				expect(vi.mocked(saveArmConfig)).toHaveBeenCalledWith({ provider_settings: { tvdb: { api_key: 'k-123' } } })
+			);
 			await fireEvent.click(tab('Identification'));
 			expect(useTvdb()).toBeVisible();
 			await waitFor(() => expect(tvdbChip()).not.toBeInTheDocument());
@@ -920,7 +1056,9 @@ describe('Settings Page', () => {
 			await fireEvent.click(tab('API Keys'));
 			await fireEvent.input(screen.getByLabelText(/^tvdb api key$/i), { target: { value: 'k-123' } });
 			await fireEvent.click(screen.getByRole('button', { name: /^save/i }));
-			await waitFor(() => expect(vi.mocked(saveArmConfig)).toHaveBeenCalledWith({ tvdb_api_key: 'k-123' }));
+			await waitFor(() =>
+				expect(vi.mocked(saveArmConfig)).toHaveBeenCalledWith({ provider_settings: { tvdb: { api_key: 'k-123' } } })
+			);
 			await fireEvent.click(tab('Identification'));
 			await waitFor(() => expect(tvdbChip()).not.toBeInTheDocument());
 			expect(useTvdb().checked).toBe(true);
@@ -957,6 +1095,143 @@ describe('Settings Page', () => {
 			const select = await screen.findByRole('combobox', { name: /treat unidentified video discs as/i });
 			await fireEvent.change(select, { target: { value: 'tv' } });
 			await waitFor(() => expect(vi.mocked(saveArmConfig)).toHaveBeenCalledWith({ miss_media_type: 'tv' }));
+		});
+	});
+
+	describe('Sessions tab links', () => {
+		const session = (id: string, name: string) => ({
+			id,
+			name,
+			media_type: 'movie',
+			is_builtin: false,
+			rip_preset_id: 'r1',
+			transcode_preset_id: null,
+			output_path_template: 'movies/{title}.{ext}',
+			extras_templates: null,
+			tick_one_version: true,
+			overrides_json: null,
+			remove_raw_on_complete: true,
+			created_by_user_id: null,
+			created_at: null,
+			updated_at: null
+		});
+
+		beforeEach(async () => {
+			const { fetchSessions } = await import('$lib/api/sessions');
+			vi.mocked(fetchSessions).mockResolvedValue([session('s1', 'ses Alpha'), session('s2', 'ses Beta')] as never);
+		});
+
+		afterEach(async () => {
+			const { fetchSessions } = await import('$lib/api/sessions');
+			vi.mocked(fetchSessions).mockResolvedValue([]);
+		});
+
+		const closeEditor = () => fireEvent.click(screen.getByRole('button', { name: /^cancel$/i }));
+
+		it('opens the session the address names when the page loads', async () => {
+			window.location.hash = '#sessions/session=s1';
+			renderComponent(SettingsPage);
+			expect(await screen.findByDisplayValue('ses Alpha')).toBeInTheDocument();
+		});
+
+		it('opens a link that arrives while the Sessions tab is already open', async () => {
+			window.location.hash = '#sessions';
+			await renderAndWait();
+			await screen.findByText('ses Alpha');
+			window.location.hash = '#sessions/session=s1';
+			expect(await screen.findByDisplayValue('ses Alpha')).toBeInTheDocument();
+		});
+
+		it('follows a second link once the first editor is closed', async () => {
+			window.location.hash = '#sessions/session=s1';
+			renderComponent(SettingsPage);
+			await screen.findByDisplayValue('ses Alpha');
+			await closeEditor();
+			window.location.hash = '#sessions/session=s2';
+			expect(await screen.findByDisplayValue('ses Beta')).toBeInTheDocument();
+		});
+
+		it('opens the list, not the editor, on coming back to Sessions by the tabs', async () => {
+			window.location.hash = '#sessions/session=s1';
+			renderComponent(SettingsPage);
+			await screen.findByDisplayValue('ses Alpha');
+			await closeEditor();
+			await fireEvent.click(screen.getByRole('tab', { name: 'Users' }));
+			await fireEvent.click(screen.getByRole('tab', { name: 'Sessions' }));
+			expect(window.location.hash).toBe('#sessions');
+			await screen.findByText('ses Alpha');
+			// Long enough for the lists to load and a kept target to open its editor.
+			await new Promise((r) => setTimeout(r, 300));
+			expect(screen.queryByDisplayValue('ses Alpha')).toBeNull();
+		});
+	});
+
+	describe('Sessions tab transcode profile editor', () => {
+		const profile = {
+			id: 't1',
+			name: 'Movies',
+			media_type: 'movie',
+			is_builtin: false,
+			tool: 'handbrake',
+			preset_ref: 'H.264 MKV 1080p30',
+			handbrake_settings: null,
+			family_bases: null,
+			behaviours: null,
+			imported: false,
+			issues: [],
+			host_notes: [],
+			container: 'mkv',
+			encoder: 'any_h264',
+			extra_args: null,
+			created_by_user_id: null,
+			created_at: null,
+			updated_at: null
+		};
+		const deinterlaceField = {
+			key: 'transcode_deinterlace',
+			group: 'Transcoding',
+			tier: 'operator',
+			label: 'Deinterlacing',
+			help: '',
+			type: 'enum',
+			editable: true,
+			enum_values: ['auto', 'always', 'off'],
+			enum_labels: { auto: 'Auto (Blu-ray off, other discs on)', always: 'Always', off: 'Off (the profile decides)' }
+		};
+
+		beforeEach(async () => {
+			const { fetchTranscodePresets } = await import('$lib/api/transcode-presets');
+			const { fetchHandbrakeSchema } = await import('$lib/api/handbrake-schema');
+			vi.mocked(fetchTranscodePresets).mockResolvedValue([profile] as never);
+			vi.mocked(fetchHandbrakeSchema).mockResolvedValue(slimSchema as never);
+			handbrakeSchema.reset();
+		});
+
+		afterEach(async () => {
+			const { fetchTranscodePresets } = await import('$lib/api/transcode-presets');
+			const { fetchHandbrakeSchema } = await import('$lib/api/handbrake-schema');
+			vi.mocked(fetchTranscodePresets).mockResolvedValue([]);
+			vi.mocked(fetchHandbrakeSchema).mockRejectedValue(new Error('No HandBrake schema loaded yet'));
+			handbrakeSchema.reset();
+			stopEncoderEvents();
+		});
+
+		it('names the Settings value on the Inherit option of an automatic change', async () => {
+			vi.mocked(fetchSettings).mockResolvedValueOnce({
+				config: { ...mockConfig, transcode_deinterlace: 'off' },
+				schema: {
+					groups: mockSchema.groups.map((g) =>
+						g.name === 'Transcoding' ? { ...g, fields: [...g.fields, deinterlaceField] } : g
+					)
+				},
+				infra: { RAW_ROOT: '/raw' },
+				arm_config: {},
+				transcoder_config: null
+			} as never);
+			window.location.hash = '#sessions/transcode-preset=t1';
+			renderComponent(SettingsPage);
+			const select = await screen.findByLabelText('Deinterlacing');
+			expect(within(select).getAllByRole('option')[0]).toHaveTextContent('Inherit (Off (the profile decides))');
 		});
 	});
 

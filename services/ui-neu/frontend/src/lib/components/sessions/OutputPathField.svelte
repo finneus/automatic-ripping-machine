@@ -1,6 +1,6 @@
 <script lang="ts">
 	import type { MediaType, TemplatePreviewRequest } from '$lib/types/api.gen';
-	import { mediaTokens } from '../../sessions/sample-tokens';
+	import { mediaTokens, type TemplateScope } from '../../sessions/sample-tokens';
 	import { TemplatePreview } from '../../stores/session-template-preview.svelte';
 
 	interface Props {
@@ -8,21 +8,41 @@
 		mediaType: MediaType;
 		onchange: (v: string) => void;
 		has_transcode_preset?: boolean;
+		/** `extra` is one entry of a movie or TV session's extras templates, which also has {extra_title}. */
+		scope?: TemplateScope;
 		id?: string;
 		disabled?: boolean;
 		/** Id of the message that marks the input invalid; unset while it is valid. */
 		errorId?: string;
 	}
 
-	let { value, mediaType, onchange, has_transcode_preset, id, disabled = false, errorId }: Props = $props();
+	let {
+		value,
+		mediaType,
+		onchange,
+		has_transcode_preset,
+		scope = 'main',
+		id,
+		disabled = false,
+		errorId
+	}: Props = $props();
 
-	// Tokens that commonly have no value; each gets an extra chip inserting {token?}.
-	const OPTIONAL_CHIPS = new Set(['year']);
+	// Tokens that commonly have no value; each gets an extra chip inserting {token?}. The edition tokens are
+	// empty for the one kept version of a film, so their required form fails the apply for most movies.
+	const OPTIONAL_CHIPS = new Set(['year', 'edition', 'plex_edition']);
 
 	const preview = new TemplatePreview();
 
-	function previewRequest(template: string, type: MediaType, hasPreset: boolean | undefined): TemplatePreviewRequest {
+	function previewRequest(
+		template: string,
+		type: MediaType,
+		hasPreset: boolean | undefined,
+		scope: TemplateScope
+	): TemplatePreviewRequest {
 		const body: TemplatePreviewRequest = { template, media_type: type };
+		if (scope !== 'main') {
+			body.scope = scope;
+		}
 		if (hasPreset !== undefined) {
 			body.has_transcode_preset = hasPreset;
 		}
@@ -35,6 +55,7 @@
 		const template = value;
 		const type = mediaType;
 		const hasPreset = has_transcode_preset;
+		const templateScope = scope;
 
 		preview.cancel();
 
@@ -43,7 +64,7 @@
 			return;
 		}
 
-		preview.schedule(() => previewRequest(template, type, hasPreset));
+		preview.schedule(() => previewRequest(template, type, hasPreset, templateScope));
 
 		return preview.cancel;
 	});
@@ -53,7 +74,7 @@
 		onchange(newValue);
 	}
 
-	let tokens = $derived(mediaTokens(mediaType));
+	let tokens = $derived(mediaTokens(mediaType, scope));
 </script>
 
 <div class="stack stack-sm">

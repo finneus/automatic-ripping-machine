@@ -5,6 +5,7 @@ Reads each output line, keeps per-title state and fires the rip callbacks.
 
 import asyncio
 import logging
+import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import Any
@@ -14,18 +15,25 @@ from arm_common.log_format import quarter_crossed
 from arm_ripper.rip.makemkv_robot import (
     PRGT_RE,
     QUOTED_ARG_RE,
-    READ_ERROR_CODE,
     TITLE_FAIL_CODE,
-    extract_title_index_from_msg5003,
+    CopyComplete,
+    extract_output_number_from_msg5003,
+    parse_copy_complete,
     parse_diagnostic_msg,
+    parse_error_msg,
+    parse_failure_cause,
     parse_msg_args,
     parse_prgc_save_position,
     parse_prgt_title,
     parse_progress_fractions,
+    title_failure_reason,
 )
 from arm_ripper.rip_events import title_progress_message, title_started_message
 
 logger = logging.getLogger("arm_ripper.rip.makemkv")
+
+# A damaged disc sends one MSG:2003 per bad sector; the first few of a code name the cause.
+MAX_DIAGNOSTICS_PER_CODE = 3
 
 OnTitleStart = Callable[[int], Awaitable[None]]
 # Fired the instant title N's save phase is known to be complete:
@@ -40,6 +48,11 @@ OnTitleDone = Callable[[int], Awaitable[None]]
 # 100 % across the whole disc. See `_OpticalRip._on_disc_progress` for
 # the track id each report names.
 OnDiscProgress = Callable[[float], Awaitable[None]]
+# Fired with the source index of the title MakeMKV is saving (None when none has
+# been announced) and its own PRGV `current/max` fraction, just before
+# `on_disc_progress` for the same PRGV line, so a listener can report both
+# figures together and tell which title they belong to.
+OnTitleProgress = Callable[[int | None, float], None]
 
 
 @dataclass(frozen=True)
@@ -47,6 +60,7 @@ class RipCallbacks:
     """The progress callbacks a makemkvcon run reports through; each is optional."""
 
     on_title_start: OnTitleStart | None = None
+    on_title_progress: OnTitleProgress | None = None
     on_disc_progress: OnDiscProgress | None = None
     on_title_done: OnTitleDone | None = None
 
@@ -58,15 +72,6 @@ class _TitleState:
     fail_reason: str | None = None
     started_emitted: bool = False
     done_emitted: bool = False
-    read_errors: int = 0
-    first_read_error: str | None = None
-
-    def with_read_errors(self, reason: str) -> str:
-        """`reason`, followed by how many disc read errors (MSG:2003) the title hit and the first one, if any."""
-        if not self.read_errors:
-            return reason
-        noun = "error" if self.read_errors == 1 else "errors"
-        return f"{reason} ({self.read_errors} disc read {noun}, first: {self.first_read_error})"
 
 
 @dataclass
@@ -95,6 +100,23 @@ class ParserState:
     # this is seen so a 6-hour RIP_TIMEOUT_SECONDS doesn't run out.
     # See docs/user/MakeMKV-Ripper.md § Failure modes.
     binary_expired: bool = False
+    # The last MakeMKV failure cause (read/write/create error, see
+    # FAILURE_CAUSE_CODES) seen since the current title started; a MSG:5003
+    # names it after its own text.
+    pending_cause: str | None = None
+    # How many diagnostics of each MSG code were kept (at most
+    # MAX_DIAGNOSTICS_PER_CODE) and how many error MSG lines of each code were
+    # seen (the first is logged at warning, the rest counted in one summary).
+    diagnostic_counts: dict[int, int] = field(default_factory=dict)
+    error_counts: dict[int, int] = field(default_factory=dict)
+    # When each line arrived, on `clock`, so a run can tell how long its output has been quiet and when it said it was
+    # complete. `completed` is set the first time the run says so, by MSG:5036/5037 or by the save reaching 100 %.
+    clock: Callable[[], float] = field(default=time.monotonic, compare=False)
+    last_line_at: float | None = field(default=None, compare=False)
+    copy_complete: CopyComplete | None = None
+    copy_complete_at: float | None = None
+    save_full_at: float | None = None
+    completed: asyncio.Event = field(default_factory=asyncio.Event, compare=False)
 
 
 async def _call_safely(label: str, callback: Callable[..., Awaitable[None]], *args: Any) -> None:
@@ -134,12 +156,6 @@ async def _emit_title_done(
         await _call_safely("title done", on_title_done, title_idx)
 
 
-def _rendered_text(line: str) -> str | None:
-    """The first quoted argument of a MSG line, the message as MakeMKV rendered it, unescaped; None if it has none."""
-    rendered = next(iter(QUOTED_ARG_RE.finditer(line)), None)
-    return rendered.group(1).replace('\\"', '"') if rendered else None
-
-
 class _LineParser:
     """Applies makemkvcon robot lines one at a time to the parser state, firing the rip callbacks."""
 
@@ -150,11 +166,13 @@ class _LineParser:
         callbacks: RipCallbacks,
         eligible: list[int],
         gate_disc_progress: bool,
+        first_output_number: int = 0,
     ) -> None:
         self._proc = proc
         self._state = state
         self._callbacks = callbacks
         self._eligible = eligible
+        self._first_output_number = first_output_number
         self._gate_disc_progress = gate_disc_progress
 
     async def feed(self, line: str) -> None:
@@ -168,6 +186,7 @@ class _LineParser:
             self._apply_save_position,
             self._apply_title_line,
             self._apply_milestone,
+            self._apply_copy_complete,
             self._apply_msg,
         ):
             if await apply(line):
@@ -198,15 +217,27 @@ class _LineParser:
         fractions = parse_progress_fractions(line)
         if fractions is None:
             return False
+        self._note_save_full(*fractions)
         if self._saving():
             await self._report_progress(*fractions)
         return True
 
     async def _report_progress(self, title_fraction: float, disc_fraction: float) -> None:
-        """Log the title's quarter step and send the disc-overall fraction to the callback."""
+        """Log the title's quarter step, then send the title's own fraction and the disc-overall fraction to their
+        callbacks, in that order; the title's goes with its source index."""
         self._log_title_progress(title_fraction)
+        if self._callbacks.on_title_progress is not None:
+            self._notify_title_progress(self._callbacks.on_title_progress, title_fraction)
         if self._callbacks.on_disc_progress is not None:
             await _call_safely("disc progress", self._callbacks.on_disc_progress, disc_fraction)
+
+    def _notify_title_progress(self, callback: OnTitleProgress, title_fraction: float) -> None:
+        """Call the synchronous title-progress listener; a raise is logged at debug and swallowed, so the disc report
+        that follows still goes."""
+        try:
+            callback(self._state.current_title, title_fraction)
+        except Exception as exc:
+            logger.debug("title progress callback raised: %s", exc)
 
     def _log_title_progress(self, title_fraction: float) -> None:
         """Log `title.progress` when the current title's own progress crosses a 25 % step."""
@@ -228,6 +259,14 @@ class _LineParser:
     def _saving(self) -> bool:
         """The save phase has begun (or this run has no analyse phase to skip)."""
         return self._state.save_phase_started or self._state.current_title is not None or not self._gate_disc_progress
+
+    def _note_save_full(self, cur_frac: float, total_frac: float) -> None:
+        """The first PRGV of the save phase with both `current` and `total` at `max`: record when the whole run's save
+        reached 100 %. `current` alone reaches `max` at the end of every title of an `mkv all` run."""
+        in_save_phase = self._state.save_phase_started or self._state.current_title is not None
+        if cur_frac >= 1.0 and total_frac >= 1.0 and in_save_phase and self._state.save_full_at is None:
+            self._state.save_full_at = self._state.last_line_at
+            self._state.completed.set()
 
     async def _apply_save_position(self, line: str) -> bool:
         """PRGC:5017: map the output position to its source title and start it, ending the previous one."""
@@ -258,11 +297,12 @@ class _LineParser:
         return False
 
     def _log_title_started(self, source_idx: int) -> None:
-        """Restart the quarter tracking for a new title and log its `title.started`.
+        """Reset the per-title quarter tracking and failure cause for a new title and log its `title.started`.
 
         The line names the title's file position, so a title outside the eligible list logs none.
         """
         self._state.title_logged_pct = 0
+        self._state.pending_cause = None
         if source_idx not in self._eligible:
             return
         position = self._eligible.index(source_idx) + 1
@@ -308,48 +348,90 @@ class _LineParser:
             return True
         return False
 
-    async def _apply_msg(self, line: str) -> bool:
-        """A MSG line: keep diagnostics, capture a MSG:5003 title failure, and log it at debug."""
-        if line.startswith("MSG:"):
-            diag = parse_diagnostic_msg(line)
-            if diag is not None:
-                self._state.diagnostics.append(diag[1])
-            parsed = parse_msg_args(line)
-            if parsed is not None:
-                code, args = parsed
-                if code == TITLE_FAIL_CODE:
-                    self._record_title_failure(line, args)
-                elif code == READ_ERROR_CODE:
-                    self._record_read_error(line)
-            logger.debug("makemkvcon: %s", line)
-            return True
+    async def _apply_copy_complete(self, line: str) -> bool:
+        """MSG:5036/5037, the first time it appears: record the run's own word that it is complete. Never takes the
+        line (5037 is also a diagnostic), so the MSG handler still sees it."""
+        done = parse_copy_complete(line)
+        if done is not None and self._state.copy_complete is None:
+            self._state.copy_complete = done
+            self._state.copy_complete_at = self._state.last_line_at
+            self._state.completed.set()
         return False
 
-    def _record_title_failure(self, line: str, args: list[str]) -> None:
-        """Store a MSG:5003 failure reason on its title, or warn when the title index can't be found."""
-        fail_idx = extract_title_index_from_msg5003(args)
-        reason = _rendered_text(line) or "save failed"
-        if fail_idx is not None:
-            ts = self._state.titles.setdefault(fail_idx, _TitleState())
-            ts.fail_reason = reason
-        else:
-            # Unattributable fail — append to overall diagnostics
-            # so the disc-level error captures it.
-            logger.warning("MSG:5003 without parseable title index: %s", line)
+    async def _apply_msg(self, line: str) -> bool:
+        """A MSG line: keep diagnostics and the pending failure cause, capture a MSG:5003 title failure, and log it."""
+        if not line.startswith("MSG:"):
+            return False
+        diag = parse_diagnostic_msg(line)
+        if diag is not None:
+            self._keep_diagnostic(*diag)
+        cause = parse_failure_cause(line)
+        if cause is not None:
+            self._state.pending_cause = cause
+        attributed = self._capture_title_failure(line)
+        warned = self._log_msg(line)
+        if not attributed:
+            _log_unattributed_failure(line, already_warned=warned)
+        return True
 
-    def _record_read_error(self, line: str) -> None:
-        """Count a MSG:2003 read error against the title being saved, logging the first one per title at warning.
+    def _keep_diagnostic(self, code: int, text: str) -> None:
+        """Add a diagnostic to the state unless MAX_DIAGNOSTICS_PER_CODE of its code are already kept."""
+        kept = self._state.diagnostic_counts.get(code, 0)
+        if kept < MAX_DIAGNOSTICS_PER_CODE:
+            self._state.diagnostic_counts[code] = kept + 1
+            self._state.diagnostics.append(text)
 
-        A read error before any title is being saved (the scan, the analyse phase) belongs to no title and stays at
-        debug only."""
-        title_idx = self._state.current_title
-        if title_idx is None:
-            return
-        ts = self._state.titles.setdefault(title_idx, _TitleState())
-        ts.read_errors += 1
-        if ts.read_errors == 1:
-            ts.first_read_error = _rendered_text(line) or line
-            logger.warning("makemkvcon read error on title %d: %s", title_idx, ts.first_read_error)
+    def _log_msg(self, line: str) -> bool:
+        """Log a MSG line: the first error of its code as rendered text at warning, anything else raw at debug.
+        True when it logged the warning."""
+        error = parse_error_msg(line)
+        if error is None:
+            logger.debug("makemkvcon: %s", line)
+            return False
+        code, text = error
+        seen = self._state.error_counts.get(code, 0) + 1
+        self._state.error_counts[code] = seen
+        if seen == 1:
+            logger.warning("makemkvcon error: %s", text)
+            return True
+        logger.debug("makemkvcon: %s", line)
+        return False
+
+    def _capture_title_failure(self, line: str) -> bool:
+        """Record a MSG:5003 failure on its title. False only for a MSG:5003 with no eligible title to carry it."""
+        parsed = parse_msg_args(line)
+        if parsed is None or parsed[0] != TITLE_FAIL_CODE:
+            return True
+        return self._record_title_failure(line, parsed[1])
+
+    def _record_title_failure(self, line: str, args: list[str]) -> bool:
+        """Store a MSG:5003 failure reason, with the pending MakeMKV cause, on the eligible title at its output
+        number. False when the failure has no eligible title number, so nothing was stored."""
+        number = extract_output_number_from_msg5003(args)
+        if number is None:
+            return False
+        position = number - self._first_output_number
+        if not 0 <= position < len(self._eligible):
+            return False
+        rendered = next(iter(QUOTED_ARG_RE.finditer(line)), None)
+        failure = rendered.group(1).replace('\\"', '"') if rendered else "save failed"
+        ts = self._state.titles.setdefault(self._eligible[position], _TitleState())
+        ts.fail_reason = title_failure_reason(failure, args, self._state.pending_cause)
+        return True
+
+
+def _log_unattributed_failure(line: str, *, already_warned: bool) -> None:
+    """Log a MSG:5003 that no eligible title carries, so the job log shows it once at warning: at debug when its
+    line was already warned as the first error of its code, at warning otherwise."""
+    level = logging.DEBUG if already_warned else logging.WARNING
+    logger.log(level, "MSG:5003 without an eligible title number: %s", line)
+
+
+def _log_repeated_errors(state: ParserState) -> None:
+    """Log one warning per MSG code whose errors came more than once, counting those after the first."""
+    for code, seen in state.error_counts.items():
+        if seen > 1:
+            logger.warning("makemkvcon: %d more MSG %d errors after the first", seen - 1, code)
 
 
 async def stream_output(
@@ -358,21 +440,34 @@ async def stream_output(
     callbacks: RipCallbacks,
     eligible_source_indexes: list[int] | None = None,
     gate_disc_progress: bool = True,
+    first_output_number: int = 0,
 ) -> None:
+    """Stream makemkvcon's robot output into `state`.
+
+    MakeMKV numbers each output file `_tNN` and names that number in MSG:5003: in an `mkv all` run the eligible titles
+    are numbered from 0 in order, and a run of one title numbers its file after that title. `first_output_number` is
+    the first eligible title's number, so number NN belongs to eligible entry NN - `first_output_number`.
+    """
     assert proc.stdout is not None
-    parser = _LineParser(proc, state, callbacks, eligible_source_indexes or [], gate_disc_progress)
-    while True:
-        raw = await proc.stdout.readline()
-        if not raw:
-            return
-        line = raw.decode(errors="replace").rstrip()
-        if not line:
-            continue
-        # Raw makemkvcon line → DEBUG service log, then per-job log via
-        # the backend's tailer. ~30 k lines per BD rip; gated on
-        # ARM_LOG_LEVEL=debug so it's free in INFO-mode operation.
-        logger.debug("makemkv-raw: %s", line)
-        await parser.feed(line)
+    parser = _LineParser(proc, state, callbacks, eligible_source_indexes or [], gate_disc_progress, first_output_number)
+    # The count of repeated errors is logged however the stream ends: stdout closing, or the streamer cancelled on
+    # a timeout, a stop or a cancelled caller.
+    try:
+        while True:
+            raw = await proc.stdout.readline()
+            if not raw:
+                return
+            line = raw.decode(errors="replace").rstrip()
+            if not line:
+                continue
+            # Raw makemkvcon line → DEBUG service log, then per-job log via
+            # the backend's tailer. ~30 k lines per BD rip; gated on
+            # ARM_LOG_LEVEL=debug so it's free in INFO-mode operation.
+            logger.debug("makemkv-raw: %s", line)
+            state.last_line_at = state.clock()
+            await parser.feed(line)
+    finally:
+        _log_repeated_errors(state)
 
 
 async def finish_pending_titles(state: ParserState, on_title_done: OnTitleDone | None) -> None:

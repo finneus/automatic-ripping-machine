@@ -1,9 +1,12 @@
 import { describe, it, expect } from 'vitest';
+import { BLADE_RUNNER_HELD, TOTAL_RECALL_SHORTLIST } from '$lib/__fixtures__/identify-report';
 import {
 	jobProgress,
 	isCountingDown,
 	progressSample,
-	ripStageWords,
+	hasLiveFigure,
+	rowFigures,
+	NO_FIGURES,
 	type ProgressJob,
 	type ProgressContext
 } from '../progress';
@@ -35,7 +38,6 @@ const sample = (over: Partial<LiveSample> = {}): LiveSample => ({
 	bytesDone: null,
 	bytesTotal: null,
 	rateBps: null,
-	phase: null,
 	trackId: null,
 	...over
 });
@@ -94,9 +96,27 @@ describe('jobProgress: status table', () => {
 		expect(readout(j)).toEqual({ tone: 'default', label: 'Waiting for identification', detail: null, figure: null });
 	});
 	it('awaiting_review: suggestion', () => {
-		const j = waiting({ metadata_json: { identity_suggestion: { provider: 'tmdb', title: 'Heat' } } });
+		const j = waiting({ metadata_json: { identify_report: BLADE_RUNNER_HELD } });
 		expect(states(j)).toEqual(['attention', 'pending', 'pending', 'pending', 'pending']);
-		expect(readout(j)).toEqual({ tone: 'default', label: 'Confirm the match', detail: 'Heat', figure: null });
+		expect(readout(j)).toEqual({
+			tone: 'default',
+			label: 'Confirm the match',
+			detail: 'Blade Runner 2049',
+			figure: null
+		});
+	});
+	it('awaiting_review: a shortlist with no countdown running asks for a pick', () => {
+		const shortlist = { metadata_json: { identify_report: TOTAL_RECALL_SHORTLIST } };
+		const pick = { tone: 'default', label: 'Pick the match', detail: '2 close titles', figure: null };
+		expect(readout(waiting({ ...shortlist, wait_start_time: null }))).toEqual(pick);
+		expect(readout(waiting({ ...shortlist, manual_pause: true }))).toEqual(pick);
+		expect(readout(waiting({ ...shortlist, episodes_unsure: true }))).toEqual(pick);
+	});
+	it('awaiting_review: a shortlist the backend counts down shows when the disc starts', () => {
+		const j = waiting({ metadata_json: { identify_report: TOTAL_RECALL_SHORTLIST } });
+		expect(states(j)).toEqual(states(waiting()));
+		expect(readout(j)).toEqual(readout(waiting()));
+		expect(readout(j).label).toBe('Waiting for review');
 	});
 	it('awaiting_review: previously ripped', () => {
 		const j = waiting({ metadata_json: { previously_ripped: { job_id: 'j0' } } });
@@ -159,16 +179,6 @@ describe('jobProgress: status table', () => {
 			const j = job({ status: 'ripping', rip_progress });
 			expect(readout(j)).toEqual({ tone: 'default', label: 'Ripping', detail: 'starting MakeMKV', figure: null });
 		}
-	});
-	it('ripping in the verify phase', () => {
-		const j = job({ status: 'ripping', rip_progress: rp() });
-		expect(readout(j, ripLive({ phase: 'verifying' })).label).toBe('Verifying');
-	});
-	it('ripping in a copy stage uses its words', () => {
-		const j = job({ status: 'ripping', rip_progress: rp({ current_track_index: 1 }) });
-		const r = readout(j, ripLive({ phase: 'scratch-to-media' }));
-		expect(r.label).toBe('Ripping');
-		expect(r.detail).toBe('Copying to shared storage');
 	});
 	it('ripped and ripped_partial', () => {
 		expect(states(job({ status: 'ripped' }))).toEqual(['done', 'done', 'done', 'attention', 'pending']);
@@ -256,6 +266,16 @@ describe('jobProgress: status table', () => {
 		const j = job({ status: 'complete', rip_progress: rp({ tracks_total: 1 }) });
 		expect(readout(j).detail).toBe('1 track');
 	});
+	it('transcode_cancelled: every task was stopped', () => {
+		const j = job({ status: 'ripped', transcode_progress: tp({ state: 'cancelled', tasks_done: 0 }) });
+		expect(states(j)).toEqual(['done', 'done', 'done', 'pending', 'pending']);
+		expect(readout(j)).toEqual({
+			tone: 'default',
+			label: 'Transcode cancelled',
+			detail: 'stopped by a user',
+			figure: null
+		});
+	});
 	it('transcode_failed, all failed', () => {
 		const j = job({ status: 'ripped', transcode_progress: tp({ state: 'failed', tasks_failed: 3 }) });
 		expect(states(j)).toEqual(['done', 'done', 'done', 'failed', 'pending']);
@@ -306,9 +326,9 @@ describe('jobProgress: unidentified overlay', () => {
 		expect(states(ripping)).toEqual(['attention', 'done', 'active', 'pending', 'pending']);
 		expect(readout(ripping).detail).toBe('title 2 of 4, no identity');
 	});
-	it('joins "no identity" onto the verify detail', () => {
+	it('joins "no identity" onto the starting detail', () => {
 		const j = job({ status: 'ripping', rip_progress: null, metadata_json: flagged });
-		expect(readout(j, ripLive({ phase: 'verifying' })).detail).toBe('checking the ripped files, no identity');
+		expect(readout(j).detail).toBe('starting MakeMKV, no identity');
 	});
 	it('leaves other statuses alone', () => {
 		expect(states(job({ status: 'ripped', metadata_json: flagged }))).toEqual([
@@ -354,7 +374,7 @@ describe('jobProgress: review countdown', () => {
 });
 
 describe('jobProgress: review case precedence', () => {
-	const suggestion = { identity_suggestion: { provider: 'tmdb', title: 'Heat' } };
+	const suggestion = { identify_report: BLADE_RUNNER_HELD };
 	const prev = { previously_ripped: { job_id: 'j0' } };
 	it('paused wins over a running countdown', () => {
 		expect(readout(waiting({ manual_pause: true })).label).toBe('Paused');
@@ -382,6 +402,10 @@ describe('isCountingDown', () => {
 		expect(isCountingDown(waiting(), { ...CTX, rippingPaused: true })).toBe(false);
 		expect(isCountingDown(job({ status: 'ripping' }), CTX)).toBe(false);
 	});
+	it('is true for a close shortlist, which the backend counts down, and false for a match held to confirm', () => {
+		expect(isCountingDown(waiting({ metadata_json: { identify_report: TOTAL_RECALL_SHORTLIST } }), CTX)).toBe(true);
+		expect(isCountingDown(waiting({ metadata_json: { identify_report: BLADE_RUNNER_HELD } }), CTX)).toBe(false);
+	});
 });
 
 describe('jobProgress: malformed numbers', () => {
@@ -397,21 +421,6 @@ describe('jobProgress: malformed numbers', () => {
 	it('drops a non-finite ETA but keeps the percent', () => {
 		const j = job({ status: 'ripping', rip_progress: rp() });
 		expect(readout(j, ripLive({ pct: 50, etaSeconds: Infinity })).figure).toBe('50%');
-	});
-});
-
-describe('ripStageWords', () => {
-	it('words the scratch-to-media copy stage plainly', () => {
-		expect(ripStageWords('scratch-to-media')).toBe('Copying to shared storage');
-	});
-	it('words the work-to-completed move stage plainly', () => {
-		expect(ripStageWords('work-to-completed')).toBe('Moving to completed');
-	});
-	it('shows any other stage as the ripper named it', () => {
-		expect(ripStageWords('ripping')).toBe('ripping');
-	});
-	it('is null for no stage', () => {
-		expect(ripStageWords(null)).toBeNull();
 	});
 });
 
@@ -449,5 +458,27 @@ describe('progressSample', () => {
 	it('does not fall back for a job that is not transcoding', () => {
 		expect(progressSample(job({ status: 'ripped', transcode_progress: null }), EMPTY_LIVE)).toBeNull();
 		expect(progressSample(job({ status: 'complete', transcode_progress: tp({ percent: 30 }) }), EMPTY_LIVE)).toBeNull();
+	});
+});
+
+describe('rowFigures', () => {
+	it('puts the disc-wide figure under Rip while the disc rips', () => {
+		const j = job({ status: 'ripping', rip_progress: rp({ tracks_total: 4, tracks_done: 1 }) });
+		expect(hasLiveFigure(j)).toBe(true);
+		expect(rowFigures(j, ripLive({ pct: 42 }))).toEqual({ rip: '42%', transcode: null });
+	});
+
+	it('puts the current task figure under Transcode while a task encodes', () => {
+		const j = job({ status: 'ripped', transcode_progress: tp({ state: 'transcoding', percent: 10 }) });
+		expect(hasLiveFigure(j)).toBe(true);
+		expect(rowFigures(j, encLive({ pct: 55 }))).toEqual({ rip: null, transcode: '55%' });
+	});
+
+	it('has no figure for any other stage', () => {
+		for (const status of ['created', 'identifying', 'awaiting_review', 'ripped', 'failed']) {
+			const j = job({ status });
+			expect(hasLiveFigure(j)).toBe(false);
+			expect(rowFigures(j, ripLive({ pct: 42 }))).toBe(NO_FIGURES);
+		}
 	});
 });

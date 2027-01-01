@@ -16,7 +16,7 @@ from alembic.config import Config
 from alembic.script import ScriptDirectory
 from sqlmodel import SQLModel
 
-from arm_common import TranscodeTask, User
+from arm_common import Drive, TranscodeTask, User
 
 _BACKEND_DIR = Path(__file__).parent.parent
 
@@ -35,13 +35,18 @@ def test_every_down_revision_resolves() -> None:
     assert revisions, "no migrations found"
 
 
-def test_every_revision_id_fits_the_version_column() -> None:
-    """``alembic_version.version_num`` is VARCHAR(32). A longer revision id renders
-    and walks fine offline, but ``alembic upgrade head`` fails when it stamps the id,
-    so the backend crash-loops at startup."""
-    script = _script_directory()
-    too_long = [rev.revision for rev in script.walk_revisions("base", "heads") if len(rev.revision) > 32]
+def test_every_revision_id_fits_alembic_version() -> None:
+    """`alembic_version.version_num` is VARCHAR(32): a longer revision id makes
+    the upgrade fail as it stamps the new head, so the backend cannot start."""
+    too_long = [r.revision for r in _script_directory().walk_revisions("base", "heads") if len(r.revision) > 32]
     assert too_long == []
+
+
+def test_every_revision_id_fits_alembic_version_column() -> None:
+    """alembic_version.version_num is VARCHAR(32); a longer id fails the
+    stamp on a real database, which offline SQL rendering never notices."""
+    too_long = [r.revision for r in _script_directory().walk_revisions("base", "heads") if len(r.revision) > 32]
+    assert not too_long, f"revision ids longer than 32 characters: {too_long}"
 
 
 def test_single_linear_head() -> None:
@@ -50,6 +55,16 @@ def test_single_linear_head() -> None:
     script = _script_directory()
     heads = script.get_heads()
     assert len(heads) == 1, f"expected one migration head, found {heads}"
+
+
+# alembic_version.version_num is VARCHAR(32): a longer id fails the UPDATE that
+# records it, after its migration ran, so the backend's startup upgrade crashes.
+_VERSION_NUM_LENGTH = 32
+
+
+def test_every_revision_id_fits_the_version_table() -> None:
+    too_long = [rev.revision for rev in _script_directory().walk_revisions() if len(rev.revision) > _VERSION_NUM_LENGTH]
+    assert too_long == [], f"revision ids longer than {_VERSION_NUM_LENGTH} characters: {too_long}"
 
 
 def _render_sql(from_rev: str, to_rev: str, *, downgrade: bool = False) -> str:
@@ -157,20 +172,27 @@ def test_0045_matches_the_config_model() -> None:
 
     sql = _render_sql(_IDENT_PARENT, _IDENT_REV)
     for name in (
-        "movie_sources",
-        "music_sources",
-        "search_provider_movie",
-        "search_provider_tv",
-        "search_provider_music",
         "movie_auto_apply",
         "music_auto_apply",
-        "crc64service_enabled",
     ):
         column = ConfigModel.__table__.columns[name]
         assert f"ADD COLUMN {name} " in sql, f"0045 does not add config.{name}"
         assert not column.nullable, f"Config.{name} is nullable but 0045 declares NOT NULL"
         assert column.server_default is not None, f"Config.{name} has no server_default to match 0045's"
+    # 0088 makes the provider lists nullable with no provider-naming default.
+    for name in (
+        "movie_sources",
+        "music_sources",
+        "search_provider_movie",
+        "search_provider_tv",
+        "search_provider_music",
+    ):
+        assert f"ADD COLUMN {name} " in sql, f"0045 does not add config.{name}"
+        column = ConfigModel.__table__.columns[name]
+        assert column.nullable and column.server_default is None, name
     assert "metadata_provider" not in ConfigModel.__table__.columns
+    # 0088 moves the switch into the ARM community database's provider settings.
+    assert "crc64service_enabled" not in ConfigModel.__table__.columns
 
 
 def test_0049_matches_the_transcode_task_model() -> None:
@@ -183,6 +205,16 @@ def test_0049_matches_the_transcode_task_model() -> None:
         assert column.nullable, f"TranscodeTask.{name} is not nullable but 0049 adds it without a default"
     down = _render_sql("0049_transcode_task_telemetry", "0048_drive_status_ripping", downgrade=True)
     assert "ALTER TABLE transcode_tasks DROP COLUMN fps" in down
+
+
+def test_0076_matches_the_drive_model() -> None:
+    """`drives.scanning` is NOT NULL with a false default on both sides, so existing rows read as not scanning."""
+    column = Drive.__table__.columns["scanning"]
+    assert not column.nullable and column.server_default is not None
+    sql = _render_sql("0072_parked_reason", "0076_drive_scanning")
+    assert "ADD COLUMN scanning BOOLEAN DEFAULT 'false' NOT NULL" in sql, sql
+    down = _render_sql("0076_drive_scanning", "0072_parked_reason", downgrade=True)
+    assert "ALTER TABLE drives DROP COLUMN scanning" in down
 
 
 def test_every_revision_after_0011_renders_offline() -> None:

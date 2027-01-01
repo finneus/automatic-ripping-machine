@@ -23,21 +23,6 @@ os.environ["ARM_SERVICE_TOKEN"] = "tok-service"
 
 
 @pytest.fixture(autouse=True)
-def _unspaced_musicbrainz_calls(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Remove the MusicBrainz client's 1 s spacing between requests.
-
-    The client sleeps for real to stay under MusicBrainz's 1 req/s limit, and
-    across the metadata tests that adds up to over a minute of waiting. Tests
-    of the spacing itself set their own interval on top of this one. The
-    import sits in the fixture so `arm_backend` is never imported before the
-    environment above is set.
-    """
-    from arm_backend.metadata import musicbrainz
-
-    monkeypatch.setattr(musicbrainz, "_MIN_INTERVAL_SECONDS", 0.0)
-
-
-@pytest.fixture(autouse=True)
 def _isolated_logging() -> Iterator[None]:
     """Undo what a test does to the root logger and the service-set logger levels.
 
@@ -56,3 +41,27 @@ def job_log() -> LineCapture:
     root.addHandler(capture)
     root.setLevel(logging.INFO)
     return capture
+
+
+@pytest.fixture(autouse=True)
+def loaded_hb_schema(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The apply gate sees the committed HandBrake schema as loaded, as a running backend does once its first
+    dump is stored; without one, profiles with HandBrake settings (every built-in) would wait for it. Tests of
+    the missing-schema path use `no_hb_schema`."""
+    from arm_backend import transcode_dispatcher
+    from tests._hb_schema import fixture_schema
+
+    monkeypatch.setattr(transcode_dispatcher, "active_handbrake_schema", fixture_schema)
+
+
+@pytest.fixture
+def no_hb_schema(loaded_hb_schema: None, monkeypatch: pytest.MonkeyPatch) -> None:
+    """No HandBrake schema loaded (a fresh install before its first dump)."""
+    from arm_backend import transcode_dispatcher
+
+    monkeypatch.setattr(transcode_dispatcher, "active_handbrake_schema", lambda: None)
+
+
+# The staging tests' database fixture (real aiosqlite, a recording hub); imported last so the
+# environment above is in place before `arm_backend` loads.
+from tests._stage_env import env  # noqa: E402, F401

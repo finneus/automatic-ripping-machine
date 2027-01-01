@@ -9,7 +9,6 @@ from arm_backend.path_template import (
     optional_tokens,
     referenced_tokens,
     required_tokens,
-    check_inside_media_root,
     validate_template,
 )
 from arm_common import MediaType
@@ -219,19 +218,36 @@ def test_expand_template_malformed_braces_raise() -> None:
 
 @pytest.mark.parametrize(
     "template",
-    ["/{title}.{ext}", "../{title}.{ext}", "/etc/{title}.{ext}", "{title}/../../{title}.{ext}"],
+    [
+        "/{title}.{ext}",
+        "/etc/{title}.{ext}",
+        "/{title} ({year?})/{title}.{ext}",
+        "../{title}.{ext}",
+        "{title}/../../{title}.{ext}",
+        "{title}/..",
+        "..",
+    ],
 )
-def test_validate_rejects_a_template_that_leaves_the_media_root(template: str) -> None:
-    with pytest.raises(TemplateValidationError, match="leaves the media root"):
+def test_validate_rejects_template_escaping_the_media_root(template: str) -> None:
+    with pytest.raises(TemplateValidationError, match="media root"):
         validate_template(template, MediaType.MOVIE, has_transcode_preset=True)
 
 
-def test_validate_rejects_a_leading_slash_only_seen_with_the_optional_token_present() -> None:
-    """`/{title} ({year?})/...` renders absolute with a year and relative without: both renders are checked."""
-    with pytest.raises(TemplateValidationError, match="leaves the media root"):
-        validate_template("/{title} ({year?})/{title}.{ext}", MediaType.MOVIE, has_transcode_preset=True)
+def test_leading_slash_is_rejected_even_when_an_optional_token_drops() -> None:
+    # Without the guard the empty-year collapse turned this relative, so where
+    # the output landed depended on the disc's data.
+    with pytest.raises(TemplateValidationError, match="media root"):
+        expand_template("/{title} ({year?})/{title}.mkv", {"title": "Iron Man", "year": ""})
 
 
-def test_check_inside_media_root_passes_a_relative_path_and_no_path() -> None:
-    check_inside_media_root("Movies/Iron Man (2008)/Iron Man.mkv")
-    check_inside_media_root(None)
+@pytest.mark.parametrize(
+    "value",
+    ["../../etc/passwd", "a/../../b", "/etc/passwd", "..", "x\x00y"],
+)
+def test_expand_rejects_a_value_that_escapes_the_media_root(value: str) -> None:
+    with pytest.raises(TemplateValidationError):
+        expand_template("{title}/{title}.mkv", {"title": value})
+
+
+def test_expand_allows_dots_inside_a_name() -> None:
+    assert expand_template("{title}/x..y.mkv", {"title": "Mr. Robot"}) == "Mr. Robot/x..y.mkv"
