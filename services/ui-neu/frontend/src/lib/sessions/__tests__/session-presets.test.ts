@@ -8,7 +8,6 @@ const makeRip = (id = 'r1', name = 'rip r1') => ({
 	media_type: 'movie' as MediaType,
 	is_builtin: false,
 	track_selection: 'main_feature' as const,
-	identification_mode: 'required' as const,
 	output_mode: 'tracks' as const,
 	track_filters_json: null,
 	created_by_user_id: null,
@@ -74,7 +73,6 @@ describe('ripPresetCopy', () => {
 			name: 'rip r1 (copy)',
 			media_type: 'movie',
 			track_selection: 'main_feature',
-			identification_mode: 'required',
 			output_mode: 'tracks',
 			track_filters_json: filters
 		});
@@ -106,8 +104,23 @@ describe('transcodePresetCopy', () => {
 			handbrake_settings: null,
 			container: 'mkv',
 			encoder: 'any_h265',
-			extra_args: '--foo'
+			extra_args: '--foo',
+			family_bases: null,
+			behaviours: null
 		});
+	});
+
+	it('copies the family bases and behaviours, never the imported flag', () => {
+		const p = {
+			...makeTranscode(),
+			family_bases: { nvenc_h264: 'H.264 NVENC 1080p' },
+			behaviours: { deinterlace: 'always', hw_decode: null },
+			imported: true
+		} as TranscodePresetView;
+		const copy = transcodePresetCopy(p);
+		expect(copy.family_bases).toEqual({ nvenc_h264: 'H.264 NVENC 1080p' });
+		expect(copy.behaviours).toEqual({ deinterlace: 'always', hw_decode: null });
+		expect(copy).not.toHaveProperty('imported');
 	});
 
 	it('names the copy clear of the taken names', () => {

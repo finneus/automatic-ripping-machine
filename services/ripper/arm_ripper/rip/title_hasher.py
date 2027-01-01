@@ -6,10 +6,6 @@ worker, overlaps the read with the rest of the rip; only the last title (or
 whatever the worker has not reached yet) is left when makemkvcon exits.
 `finish` waits for that remainder and reports it as a "verifying" pass, so
 the job page shows progress instead of a silent re-read.
-
-With `hash_files=False` (`ARM_HASH_TITLES=false`) every title is reported at
-once with no digest: nothing reads the stored sha256, and on a lone title
-(a main-feature rip) the re-read is minutes of waiting before the eject.
 """
 
 from __future__ import annotations
@@ -43,8 +39,7 @@ def _transfer_rate(moved: int, elapsed: float) -> float | None:
 
 
 class TitleHasher:
-    def __init__(self, *, hash_files: bool = True) -> None:
-        self._hash_files = hash_files
+    def __init__(self) -> None:
         self._lock = asyncio.Lock()
         self._tasks: list[asyncio.Task[None]] = []
         self._bytes_total = 0
@@ -61,14 +56,13 @@ class TitleHasher:
         self._bytes_done += n
 
     def submit(self, path: Path, size: int, then: OnHashed) -> None:
-        """Hash `path` in the background (when hashing is on), then await `then(digest)`."""
-        if self._hash_files:
-            self._bytes_total += size
+        """Hash `path` in the background, then await `then(digest)`."""
+        self._bytes_total += size
         self._tasks.append(asyncio.create_task(self._run(path, then)))
 
     async def _run(self, path: Path, then: OnHashed) -> None:
         async with self._lock:
-            digest = await self._digest(path) if self._hash_files else None
+            digest = await self._digest(path)
         await then(digest)
 
     async def _digest(self, path: Path) -> str | None:
@@ -84,19 +78,28 @@ class TitleHasher:
 
     async def finish(self, on_progress: OnVerifyProgress | None = None) -> None:
         """Wait for every submitted file, reporting progress while any remain."""
-        pending = [t for t in self._tasks if not t.done()]
+        pending = {t for t in self._tasks if not t.done()}
         if pending:
             logger.debug("verifying %d ripped file(s) still being hashed", len(pending))
-            gathered = asyncio.gather(*pending)
-            done_at_start = self._bytes_done
-            started = time.monotonic()
-            while not gathered.done():
-                if on_progress is not None:
-                    rate = _transfer_rate(self._bytes_done - done_at_start, time.monotonic() - started)
-                    await on_progress(self._bytes_done, self._bytes_total, rate)
-                await asyncio.wait({gathered}, timeout=VERIFY_PROGRESS_INTERVAL_SECONDS)
+            await self._report_until_settled(pending, on_progress)
         # Re-raise anything a `then` callback raised (a PATCH that gave up).
         await asyncio.gather(*self._tasks)
+
+    async def _report_until_settled(
+        self, pending: set[asyncio.Task[None]], on_progress: OnVerifyProgress | None
+    ) -> None:
+        """Report progress at an interval until every `pending` file is done or one has failed."""
+        done_at_start = self._bytes_done
+        started = time.monotonic()
+        failed = False
+        while pending and not failed:
+            if on_progress is not None:
+                rate = _transfer_rate(self._bytes_done - done_at_start, time.monotonic() - started)
+                await on_progress(self._bytes_done, self._bytes_total, rate)
+            done, pending = await asyncio.wait(
+                pending, timeout=VERIFY_PROGRESS_INTERVAL_SECONDS, return_when=asyncio.FIRST_EXCEPTION
+            )
+            failed = any(t.cancelled() or t.exception() is not None for t in done)
 
     def cancel(self) -> None:
         self._cancelled.set()

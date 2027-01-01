@@ -1,7 +1,7 @@
 import pytest
 
 from arm_backend.audio_preference import preferred_audio_languages, rip_track_languages
-from arm_common import Config, DiscType, IdentificationMode, MediaType, OutputMode, RipPreset, TrackSelection
+from arm_common import Config, DiscType, MediaType, OutputMode, RipPreset, TrackSelection
 
 from tests._fakes import FakeSession
 
@@ -25,7 +25,6 @@ def _preset(selection: TrackSelection) -> RipPreset:
         media_type=MediaType.MOVIE,
         is_builtin=True,
         track_selection=selection,
-        identification_mode=IdentificationMode.REQUIRED,
         output_mode=OutputMode.TRACKS,
     )
 

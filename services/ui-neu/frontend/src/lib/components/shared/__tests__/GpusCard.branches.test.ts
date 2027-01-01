@@ -3,18 +3,16 @@ import { renderComponent, screen, fireEvent, cleanup, waitFor } from '$lib/testi
 import type { WSEnvelope } from '$lib/api/ws';
 import { ApiError } from '$lib/api/client';
 
-// Branch pins for GpusCard, beside GpusCard.test.ts. One branch cannot be
-// reached from the rendered component, so nothing here forces it:
-// - The no-target early return in removeConfirmed: the only caller is the
-//   delete dialog's confirm button, and that dialog renders only while a
-//   delete target is set, so the target is always there when it runs.
+// Branch pins for GpusCard, beside GpusCard.test.ts.
 //
-// The coverage tool also reports eight open arms that are Svelte's: each
+// The coverage tool also reports thirteen open arms that are Svelte's: each
 // `{...}` in an attribute value compiles to `(...) ?? ''`, and none of these
 // values is ever null (GpuView types id, vendor and device_path as required).
 // They are g.id in the row's data-testid and in the probe error's data-testid,
 // and g.vendor and g.device_path in the Enable toggle's label and in the
-// Re-probe and Delete buttons' aria-labels.
+// Re-probe and Delete buttons' aria-labels. The other five are on each per-encoder
+// probe failure: its class, g.id and failure.id in its data-testid, and its
+// label and reason (ProbeFailure types these as strings).
 
 const mockFetchGpus = vi.fn();
 const mockUpdateGpu = vi.fn();
@@ -61,9 +59,9 @@ const qsv = {
 	vendor: 'qsv',
 	device_path: '/dev/dri/renderD128',
 	encoder_kinds: ['h264', 'h265'],
-	status: 'available',
 	enabled: true,
-	claimed_by_task_id: null,
+	max_concurrent_tasks: 1,
+	active_task_ids: [],
 	last_seen_at: null,
 	probed_at: '2026-09-01T00:00:00Z',
 	probe_error: null
@@ -121,7 +119,7 @@ describe('GpusCard probes', () => {
 		expect(screen.getByText('Testing encoders...')).toBeInTheDocument();
 	});
 
-	it('shows "Couldn\'t test" when a probe has no result after two minutes', async () => {
+	it('shows "Couldn\'t test" when a probe has no result after four minutes', async () => {
 		vi.useFakeTimers();
 		mockFetchGpus.mockResolvedValue([qsv]);
 		mockProbeGpu.mockResolvedValue(undefined);
@@ -131,7 +129,7 @@ describe('GpusCard probes', () => {
 		await vi.advanceTimersByTimeAsync(0);
 		expect(screen.getByText('Testing encoders...')).toBeInTheDocument();
 
-		await vi.advanceTimersByTimeAsync(120_000);
+		await vi.advanceTimersByTimeAsync(240_000);
 		expect(screen.queryByText('Testing encoders...')).not.toBeInTheDocument();
 		expect(screen.getByText("Couldn't test")).toBeInTheDocument();
 	});
@@ -143,7 +141,7 @@ describe('GpusCard probes', () => {
 		renderComponent(GpusCard);
 		await vi.advanceTimersByTimeAsync(0);
 		await fireEvent.click(screen.getByLabelText(/Re-probe qsv/));
-		await vi.advanceTimersByTimeAsync(120_000);
+		await vi.advanceTimersByTimeAsync(240_000);
 		expect(screen.getByText("Couldn't test")).toBeInTheDocument();
 
 		wsHandler?.(probedEvent({ gpu_id: qsv.id }));
@@ -221,7 +219,7 @@ describe('GpusCard list', () => {
 		renderComponent(GpusCard);
 		await fireEvent.click(await screen.findByRole('switch', { name: /Enable qsv/ }));
 
-		await waitFor(() => expect(mockUpdateGpu).toHaveBeenCalledWith('gpu_1', false));
+		await waitFor(() => expect(mockUpdateGpu).toHaveBeenCalledWith('gpu_1', { enabled: false }));
 		await waitFor(() =>
 			expect(screen.getByRole('switch', { name: /Enable qsv/ })).toHaveAttribute('aria-checked', 'false')
 		);

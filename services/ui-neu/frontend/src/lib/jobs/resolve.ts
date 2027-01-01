@@ -1,10 +1,18 @@
-// The resolve request bodies the UI sends, for the job page's in-place fact
-// edit, the identify dialog's manual entry and the music search's release
-// apply, the title search's apply, and whether a fact edit re-runs the episode
-// match. Pure, so each rule is tested without the page or the dialog.
-import type { MatchProvider, resolveJob } from '$lib/api/jobs';
-import type { ExternalIds, JobView, MetadataCandidate, MetadataReleaseTrack } from '$lib/types/api.gen';
+// The resolve request bodies the UI sends: the job page's in-place fact and
+// CD field edits, the music search's release apply, the title search's apply,
+// and whether a fact edit re-runs the episode match. Pure, so each rule is
+// tested without the page.
+import type { resolveJob } from '$lib/api/jobs';
+import type {
+	GenreVote,
+	JobView,
+	ProviderRecordView,
+	MetadataReleaseTrack,
+	MusicMeta,
+	MusicTrackMeta
+} from '$lib/types/api.gen';
 import type { EditableJobField } from '$lib/jobs/fields';
+import { candidateFacts } from '$lib/match/match';
 
 export type ResolveBody = Parameters<typeof resolveJob>[1];
 
@@ -32,45 +40,65 @@ export function buildResolveBody(job: JobView, field: EditableJobField | 'title'
 	return body;
 }
 
-/**
- * The identify dialog's resolve body for a CD: the trimmed album as the title,
- * and `music` holding the trimmed artist, album and one track per title.
- */
-export function cdIdentifyBody(f: {
-	album: string;
-	artist: string;
-	year: number | null;
-	trackTitles: string[];
-}): ResolveBody {
-	return {
-		title: f.album.trim(),
-		year: f.year ?? null,
-		music: {
-			artist: f.artist.trim(),
-			album: f.album.trim(),
-			tracks: f.trackTitles.map((t) => ({ title: t.trim() }))
-		}
-	};
+/** One CD field edited in place: the artist, the album, or a track's title (1-based `index`). */
+export type CdEdit = { field: 'artist' } | { field: 'album' } | { field: 'track'; index: number };
+
+const asText = (v: unknown) => (typeof v === 'string' ? v : '');
+
+function storedMusic(job: JobView): MusicMeta & { artist: string; album: string; tracks: MusicTrackMeta[] } {
+	const raw = (job.metadata_json as { music?: unknown } | null | undefined)?.music;
+	const music = raw && typeof raw === 'object' && !Array.isArray(raw) ? (raw as Record<string, unknown>) : {};
+	const tracks = Array.isArray(music.tracks)
+		? music.tracks.map((t) => {
+				const entry = t && typeof t === 'object' ? (t as Record<string, unknown>) : {};
+				return { ...entry, title: asText(entry.title) } as MusicTrackMeta;
+			})
+		: [];
+	return { ...music, artist: asText(music.artist), album: asText(music.album), tracks };
 }
 
 /**
- * The identify dialog's resolve body for anything but a CD: the trimmed title
- * and the year, with no `music` key.
+ * The resolve body for one CD field edited in place. The backend replaces the
+ * whole `music` block, so this restates the stored block (its other keys, such
+ * as album tags, kept) and every track (each keeping its other keys) with the
+ * one trimmed change, padding the track list with blank titles up to the
+ * scan's track count and the edited track. The album is the title; until one is stored the job's title stays,
+ * so a CD's identity can be entered a field at a time, in any order (each
+ * save identifies it with what is known). A blank album edit throws before
+ * anything is sent.
  */
-export function videoIdentifyBody(f: { title: string; year: number | null }): ResolveBody {
-	return { title: f.title.trim(), year: f.year ?? null };
+export function cdEditBody(job: JobView, edit: CdEdit, raw: string, trackCount: number): ResolveBody {
+	const music = storedMusic(job);
+	const value = raw.trim();
+	const length = Math.max(music.tracks.length, trackCount, edit.field === 'track' ? edit.index : 0);
+	const tracks = Array.from({ length }, (_, i) => music.tracks[i] ?? { title: '' });
+	if (edit.field === 'album') {
+		if (!value) throw new Error('An album is required');
+		music.album = value;
+	} else if (edit.field === 'artist') {
+		music.artist = value;
+	} else {
+		tracks[edit.index - 1] = { ...tracks[edit.index - 1], title: value };
+	}
+	return {
+		title: music.album || (job.title ?? ''),
+		year: job.year ?? null,
+		music: { ...music, tracks }
+	};
 }
 
 /**
  * The music search's resolve body for the chosen release, with the trimmed
  * album as the title, the year, disc number and disc total parsed from their
  * fields (null when blank or not a finite number), and `music` holding the
- * trimmed artist and album and each track with its position, title, length
- * and disc number (the length and disc number null when missing).
+ * trimmed artist and album, each track with its position, title, length,
+ * disc number (the length and disc number null when missing) and its
+ * recording's genres, and the release's genres, for the genre tag.
  */
 export function musicReleaseBody(
 	f: { album: string; artist: string; year: string; discNumber: string; discTotal: string },
-	tracks: MetadataReleaseTrack[]
+	tracks: MetadataReleaseTrack[],
+	genres: GenreVote[] = []
 ): ResolveBody {
 	return {
 		title: f.album.trim(),
@@ -84,8 +112,10 @@ export function musicReleaseBody(
 				position: t.position,
 				title: t.title,
 				length_ms: t.length_ms ?? null,
-				disc_number: t.disc_number ?? null
-			}))
+				disc_number: t.disc_number ?? null,
+				genres: t.genres ?? []
+			})),
+			genres
 		}
 	};
 }
@@ -102,36 +132,25 @@ export interface TitleApplyValues {
 	poster: string | null;
 }
 
-// Every show id, null when missing.
-function externalIdsFrom(ids: ExternalIds | null | undefined): ExternalIds {
-	const given = ids ?? {};
-	return {
-		imdb: given.imdb ?? null,
-		tmdb: given.tmdb ?? null,
-		tmdb_kind: given.tmdb_kind ?? null,
-		tvdb: given.tvdb ?? null,
-		tvmaze: given.tvmaze ?? null
-	};
-}
-
 /**
  * The title search's resolve body for a picked match. A picked match states
- * the whole show: every show id, nulls included, plus provider,
- * poster and facts in one call.
+ * the whole show: its ids (an id it lacks clears the stored one), plus
+ * provider, poster and facts in one call.
  */
-export function titleMatchBody(c: MetadataCandidate, values: TitleApplyValues, posterIsManual: boolean): ResolveBody {
+export function titleMatchBody(c: ProviderRecordView, values: TitleApplyValues, posterIsManual: boolean): ResolveBody {
 	return {
 		title: values.title,
 		year: finiteNum(values.year),
 		media_type: values.isSeries ? 'tv' : 'movie',
-		external_ids: externalIdsFrom(c.external_ids),
+		external_ids: { ...c.external_ids },
 		match: {
-			provider: c.provider as MatchProvider,
+			provider: c.provider ?? '',
 			// The candidate's own poster stays the automatic one; an edit is the override.
 			poster_url: c.poster_url ?? null,
 			poster_is_manual: posterIsManual,
 			poster_url_manual: posterIsManual ? values.poster : null,
-			facts: c.facts ?? null
+			overview: c.overview ?? null,
+			facts: candidateFacts(c)
 		}
 	};
 }

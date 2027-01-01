@@ -1,10 +1,12 @@
-"""Classification of every `Settings` field for the system environment report.
+"""Classification of every `Settings` field and every provider's env-overridable setting for the system environment
+report.
 
 Fail closed: a unit test requires each `Settings` field to be listed here, and
 container env keys are masked unless named in `CONTAINER_PUBLIC_ENV`.
 """
 
-from dataclasses import dataclass
+from arm_backend.env_var import EnvVar
+from arm_backend.metadata.providers.settings import env_settings
 
 ENV_GROUP_ORDER: tuple[str, ...] = (
     "Paths",
@@ -19,38 +21,29 @@ ENV_GROUP_ORDER: tuple[str, ...] = (
 )
 
 
-@dataclass(frozen=True)
-class EnvVarMeta:
-    group: str
-    secret: bool = False
-    url: bool = False
-    # Key of the DB setting this env var only seeds (a `CONFIG_FIELD_META` key,
-    # or "gpus" for ARM_GPUS); None when the env var is the live value.
-    seed_of: str | None = None
+def _paths(*names: str) -> dict[str, EnvVar]:
+    return {n: EnvVar("Paths") for n in names}
 
 
-def _paths(*names: str) -> dict[str, EnvVarMeta]:
-    return {n: EnvVarMeta("Paths") for n in names}
+def _group(group: str, *names: str, url: bool = False) -> dict[str, EnvVar]:
+    return {n: EnvVar(group, url=url) for n in names}
 
 
-def _group(group: str, *names: str, url: bool = False) -> dict[str, EnvVarMeta]:
-    return {n: EnvVarMeta(group, url=url) for n in names}
-
-
-ENV_REGISTRY: dict[str, EnvVarMeta] = {
-    "DATABASE_URL": EnvVarMeta("Server", secret=True),
-    "ARM_SERVICE_TOKEN": EnvVarMeta("Server", secret=True),
-    "TLS_CERT_PATH": EnvVarMeta("Server", secret=True),
-    "TLS_KEY_PATH": EnvVarMeta("Server", secret=True),
+ENV_REGISTRY: dict[str, EnvVar] = {
+    "DATABASE_URL": EnvVar("Server", secret=True),
+    "ARM_SERVICE_TOKEN": EnvVar("Server", secret=True),
+    "TLS_CERT_PATH": EnvVar("Server", secret=True),
+    "TLS_KEY_PATH": EnvVar("Server", secret=True),
     **_paths(
         "MEDIA_ROOT",
         "RAW_ROOT",
+        "STAGING_ROOT",
         "ARM_SCRIPTS_ROOT",
         "ISO_INGRESS_ROOT",
         "ARM_IMAGE_CACHE_PATH",
-        "ARM_THEDISCDB_PATH",
         "ARM_THEMES_PATH",
         "ARM_HOST_RAW_PATH",
+        "ARM_HOST_STAGING_PATH",
         "ARM_HOST_MEDIA_PATH",
         "ARM_HOST_LOGS_PATH",
         "ARM_HOST_CERTS_PATH",
@@ -81,34 +74,28 @@ ENV_REGISTRY: dict[str, EnvVarMeta] = {
         "Ripper",
         "ARM_RIPPER_POLL_INTERVAL_SECONDS",
         "ARM_RIPPER_MIN_LENGTH_SECONDS",
+        "ARM_RIPPER_HASH_TITLES",
         "ARM_RIPPER_MAKEMKV_KEYCHECK_INTERVAL_SECONDS",
         "ARM_RIPPER_NOT_READY_REARM_POLLS",
+        "ARM_RIPPER_PROBE_TIMEOUT_SECONDS",
         "ARM_RIPPER_OPTICAL_SR_MAX",
         "ARM_RIPPER_OPTICAL_SG_MAX",
-        "ARM_RIPPER_HASH_TITLES",
-        "ARM_RESUME_MODE",
-        "ARM_RESUME_PER_TITLE_MAX_REMAINING_PCT",
     ),
     **_group(
         "Transcode",
         "ARM_TRANSCODE_STALE_THRESHOLD_SECONDS",
         "ARM_TRANSCODE_MAX_ATTEMPTS",
         "ARM_TRANSCODE_DISPATCH_INTERVAL_SECONDS",
+        "ARM_STAGE_STALL_SECONDS",
+        "ARM_STAGE_MAX_ATTEMPTS",
         "ARM_NOTIFICATION_DISPATCH_INTERVAL_SECONDS",
         "ARM_TRANSCODE_CAPABLE",
     ),
-    "MAX_PARALLEL_TRANSCODES": EnvVarMeta("Transcode", seed_of="max_parallel_transcodes"),
-    "ARM_GPUS": EnvVarMeta("Transcode", seed_of="gpus"),
-    **_group(
-        "Providers",
-        "ARM_TMDB_BASE_URL",
-        "ARM_OMDB_BASE_URL",
-        "ARM_TVDB_BASE_URL",
-        "ARM_TVMAZE_BASE_URL",
-        "ARM_MUSICBRAINZ_BASE_URL",
-        "ARM_ARMSERVER_BASE_URL",
-        url=True,
-    ),
+    "MAX_PARALLEL_TRANSCODES": EnvVar("Transcode", seed_of="max_parallel_transcodes"),
+    "ARM_GPUS": EnvVar("Transcode", seed_of="gpus"),
+    # Each provider package's env-overridable settings (its API base URL, its folders), masked unless declared
+    # not secret.
+    **env_settings(),
     **_group("Providers", "ARM_EXTRA_IMAGE_HOSTS"),
     **_group(
         "Limits",
@@ -119,7 +106,6 @@ ENV_REGISTRY: dict[str, EnvVarMeta] = {
         "ARM_LOG_PER_FILE_HARD_CAP",
         "ARM_LOG_ZIP_PER_ENTRY_LINE_CAP",
         "ARM_LOG_ZIP_PER_ENTRY_BYTE_CAP",
-        "ARM_EVENT_RETENTION_DAYS",
     ),
     **_group(
         "IDs",
@@ -130,7 +116,7 @@ ENV_REGISTRY: dict[str, EnvVarMeta] = {
         "ARM_TRANSCODE_PGID",
         "ARM_RENDER_GID",
     ),
-    "ARM_LOG_LEVEL": EnvVarMeta("Logging"),
+    "ARM_LOG_LEVEL": EnvVar("Logging"),
 }
 
 # Non-secret keys the ripper and transcode container specs emit. Every other
@@ -153,11 +139,12 @@ CONTAINER_PUBLIC_ENV: frozenset[str] = frozenset(
         "RENDER_GID",
         "POLL_INTERVAL_SECONDS",
         "ARM_MIN_LENGTH_SECONDS",
+        "ARM_HASH_TITLES",
         "MAKEMKV_KEYCHECK_INTERVAL_SECONDS",
         "ARM_NOT_READY_REARM_POLLS",
+        "ARM_PROBE_TIMEOUT_SECONDS",
         "ARM_OPTICAL_SR_MAX",
         "ARM_OPTICAL_SG_MAX",
-        "ARM_HASH_TITLES",
         "ARM_TRANSCODE_ENCODER",
         "ARM_GPU_VENDOR",
         "ARM_GPU_DEVICE",

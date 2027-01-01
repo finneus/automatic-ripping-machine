@@ -3,31 +3,33 @@
 
 from __future__ import annotations
 
-from pathlib import Path
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import Any
 
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from arm_backend.config import settings
 from arm_backend.crash_recovery import _sweep
 from arm_backend.db import get_session
 from arm_backend import rip_preset_resolution
 from arm_backend.routers import ripper as ripper_router
 from arm_common import (
+    Config,
     DiscType,
     Drive,
     DriveStatus,
     Job,
     JobStatus,
-    ResumeMode,
+    RipInvocation,
+    RipMethod,
     Track,
     TrackKind,
     TrackStatus,
 )
 
 from tests._fakes import FakeSession
+from tests._identify_app import install
 
 
 class _CapturingHub:
@@ -85,6 +87,7 @@ def _seed(db: FakeSession, *, job_status: JobStatus = JobStatus.RIPPING) -> None
 def _make_app(db: FakeSession, *, hub: _CapturingHub | None = None) -> FastAPI:
     app = FastAPI()
     app.state.ws_hub = hub
+    install(app)
     app.include_router(ripper_router.router)
 
     async def _override_session() -> FakeSession:
@@ -125,7 +128,7 @@ def test_resume_happy_path_resets_and_emits() -> None:
     assert resumed[0]["payload"]["resumed_from_crash"] is True
 
 
-def test_resume_returns_a_finished_track_as_done_with_the_resume_policy(tmp_path: Path, monkeypatch) -> None:
+def test_resume_returns_a_finished_track_as_done_with_the_invocation_the_job_ran(tmp_path: Path) -> None:
     db = FakeSession()
     _seed(db)
     finished = tmp_path / "title_t00.mkv"
@@ -134,8 +137,10 @@ def test_resume_returns_a_finished_track_as_done_with_the_resume_policy(tmp_path
     track.status = TrackStatus.DONE
     track.output_path = str(finished)
     track.size_bytes = 16
-    monkeypatch.setattr(settings, "ARM_RESUME_MODE", ResumeMode.PER_TITLE)
-    monkeypatch.setattr(settings, "ARM_RESUME_PER_TITLE_MAX_REMAINING_PCT", 30)
+    job = db.rows["jobs"][0]
+    job.rip_method, job.rip_invocation = RipMethod.AUTO, RipInvocation.PER_TITLE
+    # The global setting changed since Start: a resume reports what the job ran, not the current setting.
+    db.rows["config"] = [Config(id=1, rip_method=RipMethod.MKV_ALL)]
     app = _make_app(db, hub=_CapturingHub())
     with TestClient(app) as client:
         r = client.post("/api/ripper/jobs/job_01JZXR7K3M5Q8N4VWA00000001/resume", headers=_service_headers())
@@ -143,7 +148,7 @@ def test_resume_returns_a_finished_track_as_done_with_the_resume_policy(tmp_path
     body = r.json()
     assert body["tracks"][0]["status"] == "done"
     assert body["tracks"][0]["attempts"] == 1
-    assert body["resume_policy"] == {"mode": "per_title", "per_title_max_remaining_pct": 30}
+    assert body["rip_invocation"] == "per_title"
 
 
 def test_resume_idempotent_does_not_inflate_attempts() -> None:

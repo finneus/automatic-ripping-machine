@@ -12,6 +12,7 @@ import { renderComponent, screen, fireEvent, cleanup, waitFor, within } from '$l
 import DiscReviewWidget from '../DiscReviewWidget.svelte';
 import type { JobView, TrackView } from '$lib/types/api.gen';
 import { createJob, createJobDetail, createTrack } from '../../../__fixtures__/job';
+import { setRemoveRawOnAbandon, setRemoveRawOnDelete } from '$lib/stores/config';
 
 vi.mock('$lib/stores/auth', async () => {
 	const { derived, writable } = await import('svelte/store');
@@ -119,16 +120,23 @@ function tvTracks(count: number, placed: number): TrackView[] {
 const TV_SOURCE_OK = {
 	media_type: 'tv',
 	has_series: true,
-	metadata_json: { identity_claims: { sources: { episodes_tmdb: { status: 'ok' } } } }
+	metadata_json: { identity_claims: { sources: { 'placement:episode_runtime:tmdb': { status: 'ok' } } } }
 } as Partial<JobView>;
 
 const TV_SOURCE_FAILED = {
 	media_type: 'tv',
 	has_series: true,
-	metadata_json: { identity_claims: { sources: { episodes_tvmaze: { status: 'error' } } } }
+	metadata_json: { identity_claims: { sources: { 'placement:episode_runtime:tvmaze': { status: 'error' } } } }
 } as Partial<JobView>;
 
 const statusRow = () => screen.findByTestId('episode-status');
+
+// The raw-files settings are module-level store state: each test starts with
+// both unknown, whatever an earlier test set.
+beforeEach(() => {
+	setRemoveRawOnDelete(null);
+	setRemoveRawOnAbandon(null);
+});
 
 describe('DiscReviewWidget sections', () => {
 	beforeEach(() => {
@@ -199,6 +207,26 @@ describe('DiscReviewWidget sections', () => {
 			await new Promise((r) => setTimeout(r, 0));
 			expect(screen.getByText('ses_1')).toBeInTheDocument();
 			expect(screen.queryByText('Movie session')).toBeNull();
+		});
+	});
+
+	describe('whole-disc rip warning', () => {
+		const someUnticked = () => tvTracks(3, 3).map((t, i) => ({ ...t, excluded: i === 2 }));
+		const titlesPanel = () => document.querySelector('.review-tracks-table-wrap');
+
+		it('shows on a TV card with the Titles section closed', async () => {
+			renderCard({ ...TV_SOURCE_OK, rip_method: 'mkv_all' }, { tracks: someUnticked() });
+			const warning = await screen.findByTestId('rip-warning');
+			expect(warning).toHaveClass('alert', 'alert-warning');
+			expect(warning).toHaveTextContent('All 3 titles still rip');
+			expect(titlesPanel()).toBeNull();
+		});
+
+		it('shows once on a movie card, whose Titles section opens', async () => {
+			renderCard({ media_type: 'movie', rip_method: 'mkv_all' }, { tracks: someUnticked() });
+			await screen.findByTestId('rip-warning');
+			await waitFor(() => expect(titlesPanel()).not.toBeNull());
+			expect(screen.getAllByTestId('rip-warning')).toHaveLength(1);
 		});
 	});
 
@@ -281,7 +309,9 @@ describe('DiscReviewWidget sections', () => {
 			renderCard({
 				...TV_SOURCE_OK,
 				episodes_unsure: true,
-				metadata_json: { identity_claims: { sources: { episodes_tmdb: { status: 'ok', suggestion: true } } } } as never
+				metadata_json: {
+					identity_claims: { sources: { 'placement:episode_runtime:tmdb': { status: 'ok', suggestion: true } } }
+				} as never
 			});
 			const row = await statusRow();
 			await waitFor(() => expect(row).toHaveAttribute('data-state', 'guess'));
@@ -305,7 +335,7 @@ describe('DiscReviewWidget sections', () => {
 			const tracks = [
 				createTrack({ id: 'a', identity_provenance: { episode_number: 'manual' } }),
 				createTrack({ id: 'b', identity_provenance: { role: 'manual' } }),
-				createTrack({ id: 'c', identity_provenance: { episode_number: 'episodes_tmdb' } }),
+				createTrack({ id: 'c', identity_provenance: { episode_number: 'placement:episode_runtime:tmdb' } }),
 				createTrack({ id: 'd', identity_provenance: null }),
 				createTrack({ id: 'e' })
 			];
@@ -378,7 +408,7 @@ describe('DiscReviewWidget sections', () => {
 		it("puts the preview's file names in the tracks table", async () => {
 			mockPreview.mockResolvedValue({ items: [{ track_id: 'trk_1', output_name: 'Kolchak S01E01.mkv' }] } as never);
 			renderCard({ media_type: 'tv' }, { tracks: withTrack });
-			await fireEvent.click(await screen.findByRole('button', { name: 'Info' }));
+			await fireEvent.click(await screen.findByRole('button', { name: 'Titles' }));
 			expect(await screen.findByTestId('track-generated-name')).toHaveTextContent('Kolchak S01E01.mkv');
 		});
 
@@ -387,7 +417,7 @@ describe('DiscReviewWidget sections', () => {
 			renderCard({ media_type: 'tv' }, { tracks: withTrack });
 			await waitFor(() => expect(mockPreview).toHaveBeenCalled());
 			await new Promise((r) => setTimeout(r, 0));
-			await fireEvent.click(await screen.findByRole('button', { name: 'Info' }));
+			await fireEvent.click(await screen.findByRole('button', { name: 'Titles' }));
 			expect(await screen.findByRole('table')).toBeInTheDocument();
 			expect(screen.queryByTestId('track-generated-name')).toBeNull();
 		});
@@ -404,6 +434,21 @@ describe('DiscReviewWidget sections', () => {
 			await waitFor(() => expect(mockFetchJob.mock.calls.length).toBeGreaterThan(loads));
 		});
 
+		it('lets the dialog open the episodes of a TV disc', async () => {
+			renderCard({ media_type: 'tv', has_series: true });
+			await fireEvent.click(await screen.findByRole('button', { name: 'Apply session' }));
+			expect(screen.queryByRole('button', { name: 'Stub panel changed' })).toBeNull();
+			await fireEvent.click(screen.getByRole('button', { name: 'Stub open episodes' }));
+			expect(screen.queryByTestId('apply-session-stub')).toBeNull();
+			expect(await screen.findByRole('button', { name: 'Stub panel changed' })).toBeInTheDocument();
+		});
+
+		it('gives the dialog no episodes to open off a TV disc', async () => {
+			renderCard({ media_type: 'movie' });
+			await fireEvent.click(await screen.findByRole('button', { name: 'Apply session' }));
+			expect(screen.queryByRole('button', { name: 'Stub open episodes' })).toBeNull();
+		});
+
 		it('closes the dialog without refreshing when closed', async () => {
 			const { onrefresh } = renderCard();
 			await fireEvent.click(await screen.findByRole('button', { name: 'Apply session' }));
@@ -418,11 +463,44 @@ describe('DiscReviewWidget sections', () => {
 			vi.mocked(abandonJob).mockRejectedValue('nope');
 			const { ondismiss } = renderCard();
 			await fireEvent.click(await screen.findByRole('button', { name: 'Cancel' }));
+			await fireEvent.click(screen.getByRole('button', { name: 'Cancel job' }));
 			expect(await screen.findByText('Failed to cancel the job')).toBeInTheDocument();
 			expect(ondismiss).not.toHaveBeenCalled();
 			await fireEvent.click(screen.getByRole('button', { name: 'Dismiss error' }));
 			expect(screen.queryByText('Failed to cancel the job')).toBeNull();
 		});
+
+		it('Cancel asks first and abandons nothing when the confirmation is dismissed', async () => {
+			const { ondismiss } = renderCard();
+			await fireEvent.click(await screen.findByRole('button', { name: 'Cancel' }));
+			const dialog = screen.getByRole('dialog');
+			expect(within(dialog).getByRole('heading', { name: 'Cancel job' })).toBeInTheDocument();
+			// Not hydrated: the raw-files setting is worded conditionally.
+			expect(
+				within(dialog).getByText(
+					'Cancel this job? Any partial rip in the raw folder is removed too, unless Settings > Ripping > Raw files says to keep it.'
+				)
+			).toBeInTheDocument();
+			await fireEvent.click(within(dialog).getByRole('button', { name: 'Cancel' }));
+			expect(screen.queryByRole('dialog')).toBeNull();
+			expect(abandonJob).not.toHaveBeenCalled();
+			expect(ondismiss).not.toHaveBeenCalled();
+		});
+
+		it.each([
+			[true, 'Any partial rip in the raw folder is removed too (Settings > Ripping > Raw files).'],
+			[false, 'Any partial rip in the raw folder is kept (Settings > Ripping > Raw files).']
+		])(
+			'remove_raw_on_abandon=%s: the Cancel confirmation says what happens to any partial rip',
+			async (removeRaw, note) => {
+				setRemoveRawOnAbandon(removeRaw);
+				renderCard();
+				await fireEvent.click(await screen.findByRole('button', { name: 'Cancel' }));
+				expect(screen.getByText(`Cancel this job? ${note}`)).toBeInTheDocument();
+				await fireEvent.click(screen.getByRole('button', { name: 'Cancel job' }));
+				expect(abandonJob).toHaveBeenLastCalledWith(expect.any(String), removeRaw);
+			}
+		);
 
 		async function confirmDelete() {
 			await fireEvent.click(await screen.findByRole('button', { name: 'Delete' }));
@@ -448,11 +526,28 @@ describe('DiscReviewWidget sections', () => {
 		it('deletes nothing when the confirmation is cancelled', async () => {
 			renderCard({ status: 'ripped' });
 			await fireEvent.click(await screen.findByRole('button', { name: 'Delete' }));
-			const question = 'Delete this job? The raw files stay on disk. This cannot be undone.';
+			// The raw-files setting is not hydrated yet: worded conditionally.
+			const question =
+				'Delete this job? Files already in your library are kept. The raw rip folder is removed too, unless Settings > Ripping > Raw files says to keep it. This cannot be undone.';
 			expect(screen.getByText(question)).toBeInTheDocument();
 			await fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
 			expect(screen.queryByText(question)).toBeNull();
 			expect(deleteJob).not.toHaveBeenCalled();
+		});
+
+		it.each([
+			[true, 'The raw rip folder is removed too (Settings > Ripping > Raw files).'],
+			[false, 'The raw rip folder is kept (Settings > Ripping > Raw files).']
+		])('remove_raw_on_delete=%s: the confirmation says what happens to the raw rip folder', async (removeRaw, note) => {
+			setRemoveRawOnDelete(removeRaw);
+			renderCard({ status: 'ripped' });
+			await fireEvent.click(await screen.findByRole('button', { name: 'Delete' }));
+			expect(
+				screen.getByText(`Delete this job? Files already in your library are kept. ${note} This cannot be undone.`)
+			).toBeInTheDocument();
+			const buttons = screen.getAllByRole('button', { name: 'Delete' });
+			await fireEvent.click(buttons[buttons.length - 1]);
+			expect(deleteJob).toHaveBeenLastCalledWith(expect.any(String), removeRaw);
 		});
 	});
 
@@ -460,7 +555,7 @@ describe('DiscReviewWidget sections', () => {
 		it('asks for a title and sends nothing when an identify-only job has none', async () => {
 			renderCard({ title: null, status: 'awaiting_user_id' });
 			await fireEvent.click(await screen.findByRole('button', { name: 'Start rip' }));
-			expect(screen.getByText('A title is required to start. Open Info or Search to set one.')).toBeInTheDocument();
+			expect(screen.getByText('Set a title before starting.')).toBeInTheDocument();
 			expect(resolveJob).not.toHaveBeenCalled();
 		});
 

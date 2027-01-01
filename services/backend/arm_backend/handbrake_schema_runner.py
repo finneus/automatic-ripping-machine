@@ -3,7 +3,7 @@
 The runner starts one short-lived container of the base (no GPU) transcode image in
 `python -m arm_transcode.main --dump-schema` mode. The worker prints the schema baked into the image as one
 JSON line and exits 0; the runner stores a dump with a new `content_hash` as a `handbrake_schemas` row and
-swaps the loaded schema into the `SchemaStore`.
+swaps the loaded schema into the `SchemaStore`, then redrains the applications parked waiting for it.
 
 Failure is reported, never raised: a non-zero exit or output that is not the expected JSON (most often an
 image that predates `--dump-schema`) tells the operator to rebuild or pull the image. With no docker client
@@ -28,9 +28,12 @@ from sqlmodel import col, select
 from arm_backend.config import Settings
 from arm_backend.gpu_probe_runner import decode_output, is_timeout
 from arm_backend.handbrake_schema_store import SchemaStore
+from arm_backend.session_drain import redrain_parked_applications
+from arm_backend.tracked_tasks import TrackedTasks
 from arm_backend.transcode_container_spec import container_identity_env
 from arm_backend.transcode_dispatcher import TranscodeDispatcher
 from arm_backend.transcode_images import image_for
+from arm_backend.ws import WSHub
 from arm_common import HandbrakeSchemaRecord
 from arm_common.handbrake_schema.loader import load_schema
 from arm_common.handbrake_schema.types import HandbrakeSchema
@@ -73,41 +76,33 @@ class HandbrakeSchemaRunner:
         db_factory: async_sessionmaker[AsyncSession],
         dispatcher: TranscodeDispatcher,
         store: SchemaStore,
+        hub: WSHub | None,
     ) -> None:
         self._settings = settings
         self._db_factory = db_factory
         self._dispatcher = dispatcher
         self._store = store
-        self._tasks: set[asyncio.Task[None]] = set()
+        self._hub = hub
+        self._tasks = TrackedTasks()
 
     # --- triggers ----------------------------------------------------------
 
     def start_boot_run(self) -> asyncio.Task[None]:
-        return self._spawn(self._refresh_quietly())
+        return self._tasks.spawn(self._refresh_quietly())
 
     def request_refresh_if_hash_differs(self, schema_hash: str) -> None:
         """Fire-and-forget refresh for a transcoder that reported a different schema. One refresh at a time."""
         current = self._store.current()
-        if (current is not None and current.content_hash == schema_hash) or self._tasks:
+        if (current is not None and current.content_hash == schema_hash) or len(self._tasks):
             return
-        self._spawn(self._refresh_quietly())
+        self._tasks.spawn(self._refresh_quietly())
 
     def pending_tasks(self) -> list[asyncio.Task[None]]:
-        return list(self._tasks)
+        return self._tasks.pending()
 
     async def shutdown(self, grace_s: float = SHUTDOWN_GRACE_S) -> None:
         """Cancel running refreshes, waiting briefly so each removes its container."""
-        tasks = list(self._tasks)
-        for task in tasks:
-            task.cancel()
-        if tasks:
-            await asyncio.wait(tasks, timeout=grace_s)
-
-    def _spawn(self, coro: Any) -> asyncio.Task[None]:
-        task = asyncio.create_task(coro)
-        self._tasks.add(task)
-        task.add_done_callback(self._tasks.discard)
-        return task
+        await self._tasks.cancel_all(grace_s)
 
     async def _refresh_quietly(self) -> None:
         try:
@@ -139,6 +134,9 @@ class HandbrakeSchemaRunner:
             return f"schema dump could not be loaded: {exc}"
         await self._store_row(raw, schema, image)
         self._store.replace(schema)
+        # Applications parked waiting for a schema can go ahead now.
+        async with self._db_factory() as db:
+            await redrain_parked_applications(db, self._hub, trigger="handbrake schema")
         return None
 
     async def _pick_image(self) -> str:

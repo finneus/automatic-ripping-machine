@@ -31,6 +31,8 @@ Single row. Runtime configuration that the UI writes to — third-party API keys
 - `omdb_api_key` (text, nullable)
 - `musicbrainz_user_agent` (text, nullable)
 - `auto_transcode_on_idle` (bool)
+- `transcode_deinterlace` (text: `auto` | `always` | `off`, nullable; `auto` when NULL) and `transcode_hw_decode` (text: `auto` | `off`, nullable; `auto` when NULL) — the automatic changes a HandBrake run gets (see [Hardware-Transcoding](../../user/Hardware-Transcoding.md)); each transcode preset's `behaviours` can override either. Added by `0092_transcode_bases_behaviours`; checked in Python, no Postgres enum.
+- `transcode_ten_bit` (text: `allow_8bit` | `require_10bit`, default `allow_8bit`) and `transcode_language_lists` (text: `fill` | `leave`, default `fill`) — the other two automatic changes; each preset's `behaviours` can override either. `audio_languages` and `subtitle_languages` (text[], default `{}`: ISO 639-2 codes in order of preference) are what `fill` fills in. Added by `0093_languages_ten_bit`; checked in Python, no Postgres enum.
 - `default_retention_policy` (enum: keep_forever | prune_after_session | custom)
 - `notification_apprise_urls` (text[] — list of Apprise-native URLs; UI is a textarea, validated on save)
 - `session_signing_key` (bytea — auto-generated on first Backend boot; HS256 signing secret for user-auth JWTs; rotating this value invalidates all outstanding tokens)
@@ -82,13 +84,13 @@ The **checkpoint unit**. Every title on a DVD/BD or every song on a CD is a trac
 - `index` (int — zero-based position on the disc)
 - `source_ref` (text — MakeMKV title id / CD track number / etc.)
 - `label` (text, nullable — human-readable title name, e.g. "Theatrical Cut", "Sing-Along Version". Unpopulated on v3.0; forward-compat for community-DB lookup keyed on the job's `disc_fingerprint`.)
-- `role` (enum `TrackRole`, nullable: `main` | `episode` | `extra` | `trailer` | `other`. What the title is on the disc. Set by identity sources through the resolver (`arm_backend.identity`) or by the operator; stored as VARCHAR and validated in the app layer.)
+- `role` (enum `TrackRole`, nullable: `main` | `episode` | `trailer` | `featurette` | `deleted_scene` | `behind_the_scenes` | `interview` | `short` | `extra`. What the title is on the disc; `extra` is the generic extra. Set by identity sources through the resolver (`arm_backend.identity`) or by the operator; stored as VARCHAR and validated in the app layer.)
 - `edition` (text, nullable — per-track edition tag: `theatrical`, `directors_cut`, `final_cut`, etc. Per-track rather than per-job because one disc can carry multiple editions as distinct tracks — Blade Runner Ultimate Collector's Edition, or Hancock's theatrical+extended on a single disc.)
 - `title`, `year`, `imdb_id`, `poster_url` (nullable — per-track identity for multi-title discs such as TV box sets; null means inherit the job's value)
 - `season`, `episode_number`, `episode_number_end`, `episode_name` (nullable — per-track season and episode; `episode_number_end` is the last episode for a title spanning two consecutive episodes)
 - `identity_provenance` (jsonb, nullable — `{attribute: source_id}` for the fields the identity resolver set)
-- `excluded` (bool, default false — omits the title from transcode output; the disc still rips whole, except when exactly one eligible title is kept, which the ripper then rips on its own)
-- `custom_filename` (text, nullable — overrides the template-rendered name for this track)
+- `excluded` (bool, default false — omits the title from transcode output; the disc still rips whole)
+- `custom_filename` (text, nullable — overrides the template-rendered name for this track. Only the operator sets it: the resolver takes a track's `filename` claim from the `manual` source alone, so no provider or disc map can give every track one name.)
 - `expected_duration_seconds` (int, nullable)
 - `status` (enum: queued | in_progress | done | failed)
 - `attempts` (int, default 0)
@@ -110,7 +112,7 @@ Controls ripper behavior: which tracks to rip, whether to identify, and what out
 - `name` (text)
 - `media_type` (enum: `movie` | `tv` | `music` | `data` | `iso`)
 - `is_builtin` (bool — `true` rows are ARM-shipped and not editable through the API)
-- `track_selection` (enum: `main_feature` | `all_tracks` | `archive` | `custom`) — `main_feature` = the longest title (at least 45 minutes when one is); among the titles within 60 seconds of it, which a disc carries once per language group, the one with the most of `config.preferred_audio_languages` in rank order, then the one whose MakeMKV title language (`ScanTitle.metadata_language`, TINFO 28) comes first in that order (it tells apart variants with the same audio but their own opening text and credits), then the most audio languages (`ScanTitle.audio_languages`, read from MakeMKV's SINFO), then the largest. `archive` = all tracks + chapters + subtitle tracks + metadata preserved. `custom` relies entirely on `track_filters_json`.
+- `track_selection` (enum: `main_feature` | `all_tracks` | `archive` | `custom`) — `main_feature` = the longest title (at least 45 minutes when one is); among the titles within 60 seconds of it, which a disc carries once per language group, the one with the most of `config.preferred_audio_languages` in rank order, then the one whose MakeMKV title language (`ScanTitle.metadata_language`, TINFO 28) comes first in that order, then the most audio languages (`ScanTitle.audio_languages`, from MakeMKV's SINFO), then the longest. A Blu-ray's languages arrive with MakeMKV's title list, which recomputes the ticks. `archive` = all tracks + chapters + subtitle tracks + metadata preserved. `custom` relies entirely on `track_filters_json`.
 - `identification_mode` (enum: `required` | `skip` | `deferred_placeholder`) — `required` = block ripping until identity is known. `skip` = home-movie style (no metadata lookup; the job is marked identified with a user-supplied or generic title). `deferred_placeholder` = rip immediately on an identify miss; raw output goes to `/raw/<job_id>/` (identity-independent); any queued session applications sit in `session_applications.status = waiting_identify` until the user resolves identity, at which point transcode fans out against the resolved title. No files are ever renamed or moved after identity resolves — see [02-job-lifecycle.md § Unidentified and placeholder rips](02-job-lifecycle.md#unidentified-and-placeholder-rips).
 - `output_mode` (enum: `tracks` | `iso` | `data_copy`) — `tracks` = per-title extraction (MakeMKV). `iso` = full-disc ISO image. `data_copy` = `cp -r` of disc contents.
 - `track_filters_json` (jsonb, nullable) — declarative rules: min/max duration, "skip Play All heuristic flag," "flag multi-feature-length tracks for user review," etc. Shape evolves as features land; no hard schema.
@@ -127,6 +129,9 @@ Controls encoding: which tool, which preset, which container. Built-ins wrap Han
 - `tool` (enum: `handbrake` | `abcde` | `none`) — `none` for ISO / data-copy passthrough sessions; no transcode runs.
 - `preset_ref` (text, nullable — HandBrake built-in preset name (e.g. `"H.265 MKV 1080p30"`, `"Apple 2160p60 4K HEVC Surround"`) or an abcde config profile key. Null for `tool=none`.)
 - `handbrake_settings` (jsonb, nullable — `{common, encoders}` HandBrake settings for this preset; replaces the former `preset_json`)
+- `family_bases` (jsonb, nullable — `{<encoder family>: <HandBrake built-in preset name>}`: the base a run on that family starts from in place of `preset_ref`. Filled with the matching NVENC and QSV presets for the stock H.265 CPU bases on create, and on update while they were stock-filled or unset; bases set by hand are kept. `0092_transcode_bases_behaviours` backfills HandBrake rows.)
+- `behaviours` (jsonb, nullable — `{deinterlace, hw_decode, ten_bit, language_lists}` overrides of the config's `transcode_deinterlace` / `transcode_hw_decode` / `transcode_ten_bit` / `transcode_language_lists`; a null field inherits. Imported profiles start with `language_lists: leave`, which `0093_languages_ten_bit` backfills.)
+- `imported` (bool, default false — a profile imported from a HandBrake export: pinned to its exported encoder, shown with a badge, and its behaviours start as Off)
 - `container` (enum: mkv | mp4 | webm | flac | mp3 | ogg | iso | none)
 - `encoder` (text, not null, default `"preset"`: a catalog id from `arm_common.encoders`, validated in the app layer, not a Postgres enum. Replaces the old `codec` + `hw_preference` columns (migration `0038_encoder_first`). `preset` means "HandBrake's own preset encoder, as-is"; `cpu_<codec>` forces software encode; `any_<codec>` prefers a verified GPU, queues if all are busy, and falls back to CPU only if this host has no eligible device for that codec at all; `qsv_<codec>` / `nvenc_<codec>` / `vaapi_<codec>` pin to that vendor and are refused at apply, or fail the task, when no device of that vendor has verified the codec. `NONE` and `ABCDE` presets must carry `encoder = "preset"`. See [02-job-lifecycle.md § Encoder claim and apply-time refusal](02-job-lifecycle.md#encoder-claim-and-apply-time-refusal).)
 - `extra_args` (text, nullable — raw CLI args appended to the tool invocation; escape hatch)
@@ -143,6 +148,7 @@ The user-facing composition: a named bundle of (rip preset, transcode preset, ou
 - `rip_preset_id` (FK → `rip_presets.id`)
 - `transcode_preset_id` (FK → `transcode_presets.id`, **nullable**) — null for ISO / data-copy sessions where no transcode stage runs.
 - `output_path_template` (text — tokenized path, **relative to the media-type library root**. Example for `media_type=movie`: `{title} ({year?})/{title} ({year?}) - {transcode_slug}.{ext}`. See [02-job-lifecycle.md § Output paths and naming](02-job-lifecycle.md#output-paths-and-naming) for defaults and token list.)
+- `extras_templates` (jsonb, nullable — one path template per extra role (`trailer`, `featurette`, `deleted_scene`, `behind_the_scenes`, `interview`, `short`, `extra`), keyed by role. Movie sessions carry the full map and other media types NULL. The defaults are the Plex folder layout (`{title} ({year?})/Trailers/{extra_title} - {transcode_slug}.{ext}` and so on, ending in `{extra_title}.mkv` for a rip-only session, which has no `{transcode_slug}` or `{ext}`); create fills them when the map is omitted, and each template that is still a Folders or Suffix preset follows the transcode preset when a save adds or clears it. A track whose output category is an extra role is named by its role's template; see the `{extra_title}` token.)
 - `overrides_json` (jsonb, nullable — per-session tweaks applied on top of the referenced presets, e.g. "use this preset but force CRF 22 instead of 20." Keeps users from having to clone a whole preset for one-field changes.)
 - `created_by_user_id` (nullable FK — null for built-ins)
 - `created_at`, `updated_at`
@@ -186,12 +192,13 @@ DB-authoritative GPU inventory, editable in Settings > GPUs. The `ARM_GPUS` env 
 - `id` (ULID)
 - `vendor` (enum: vaapi | nvenc | qsv)
 - `device_path` (text: e.g. `/dev/dri/renderD128` for VAAPI/QSV, `nvidia://0` for NVENC)
-- `encoder_kinds` (text[]: codecs the last probe actually verified with a real test encode, e.g. `['h264','h265']`; empty until the first probe, or if the probe verified nothing)
+- `encoder_kinds` (text[]: codecs the last probe actually verified with a real test encode, e.g. `['h264','h265']`, plus a `<codec>_10` kind for each one that also passed at 10-bit (`h265_10`, `av1_10`), which only the 10-bit behaviour reads; empty until the first probe, or if the probe verified nothing)
 - `status` (enum: available | busy)
 - `enabled` (bool, default true: operator switch; the dispatcher's claim and the probe both skip a disabled row, but it stays in the inventory)
 - `claimed_by_task_id` (FK → `transcode_tasks.id`, nullable)
 - `probed_at` (timestamptz, nullable: set by every probe attempt, success or failure; `NULL` means "never probed," which alone makes the row ineligible for any GPU work regardless of `encoder_kinds`)
 - `probe_error` (text, nullable: set when the probe process itself failed, or when it ran but verified nothing; `NULL` when the last probe verified at least one codec. A probe that never reached the device (container could not start, docker error, timeout) writes only this column and leaves `encoder_kinds` as it was)
+- `probe_encoder_errors` (jsonb, default `{}`: the last probe's error per catalog encoder id, the 10-bit run under `<id>_10bit`; `{}` when every run passed. Kept, like `encoder_kinds`, when a probe never reached the device. Added by `0093_languages_ten_bit`, which also sets every row's `probed_at` to NULL so it re-probes on the next boot.)
 - `last_seen_at`
 
 **Eligibility** (`arm_common.encoders.gpu_is_eligible`): a row can serve a codec iff `enabled AND probed_at IS NOT NULL AND codec IN encoder_kinds`. Transcode task spawn takes an eligible row via `SELECT … FOR UPDATE SKIP LOCKED`, flips `status` to `busy`, and passes the device path to the spawned container (`ARM_GPU_DEVICE` plus the matching vendor image, see [06-deployment.md](06-deployment.md)). Release on container exit. See [02-job-lifecycle.md § Encoder claim and apply-time refusal](02-job-lifecycle.md#encoder-claim-and-apply-time-refusal) for what happens with no eligible row, and [Hardware Transcoding § The per-device probe](../../user/Hardware-Transcoding.md#the-per-device-probe) for what runs the probe and when.
@@ -207,9 +214,7 @@ Append-only event log. Every typed event the system emits lands here. The `Notif
 - `session_application_id` (FK, nullable)
 - `payload_json` (jsonb)
 
-- `notified_at` (timestamptz, nullable — set once the notification dispatcher delivered a notable event)
-
-Retention: `ARM_EVENT_RETENTION_DAYS` (90 by default; 0 keeps every event). The Backend's `event_retention` task removes older rows at start-up and then daily, except notable events the notification dispatcher has not delivered yet. Inbox and dispatch-log rows keep their copy (`event_id` is `SET NULL`).
+Retention: 90 days by default, trimmed by a Backend background task.
 
 ## Entity relationship summary
 

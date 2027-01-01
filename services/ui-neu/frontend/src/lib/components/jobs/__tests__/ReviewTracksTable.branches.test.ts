@@ -1,11 +1,16 @@
 import { describe, it, expect, vi, afterEach, beforeEach } from 'vitest';
-import { renderComponent, screen, fireEvent, cleanup, waitFor } from '$lib/testing/render';
-import type { MetadataCandidate, ScanTitle, TrackView } from '$lib/types/api.gen';
+import { renderComponent, screen, fireEvent, cleanup, waitFor, within } from '$lib/testing/render';
+import type { ProviderRecordView, ScanTitle, TrackView } from '$lib/types/api.gen';
 import ReviewTracksTable from '../ReviewTracksTable.svelte';
 import { createJob } from '../../../__fixtures__/job';
 
-// Branch pins for ReviewTracksTable, beside ReviewTracksTable.test.ts. Every
-// branch is reachable from the rendered component.
+// Branch pins for ReviewTracksTable, beside ReviewTracksTable.test.ts. The
+// open arms the coverage tool reports are Svelte's, not the component's: each
+// text or attribute `{...}` compiles to `(...) ?? ''`. The row's year and the
+// job's year (each inside an #if on the same value), the Include checkbox's
+// label and the Source cell (`row.index` and `row.sourceName`, never nullish),
+// the table caption's count, the decoy disclosure's text (an @const string),
+// and the class chip's tone (`{toneClass(...)}`, always a string).
 
 const { adminStore } = await vi.hoisted(async () => {
 	const { writable } = await import('svelte/store');
@@ -17,6 +22,7 @@ vi.mock('$lib/stores/auth', () => ({
 }));
 
 vi.mock('$lib/api/jobs', () => ({
+	fetchMatchDetails: vi.fn(() => Promise.resolve({ candidates: [] })),
 	updateTrack: vi.fn(() => Promise.resolve({})),
 	clearTrackTitle: vi.fn(() => Promise.resolve()),
 	searchMetadata: vi.fn(),
@@ -32,7 +38,7 @@ const track = (o: Partial<TrackView>): TrackView =>
 
 const scan = (o: Partial<ScanTitle>): ScanTitle => ({ index: 0, duration_seconds: 100, ...o });
 
-const candidate: MetadataCandidate = {
+const candidate: ProviderRecordView = {
 	title: 'Picked',
 	year: 2021,
 	kind: 'movie',
@@ -67,7 +73,7 @@ describe('ReviewTracksTable header', () => {
 		expect(screen.getByRole('heading', { name: 'Tracks (2)' })).toBeInTheDocument();
 		expect(screen.getByRole('columnheader', { name: 'Title' })).toBeInTheDocument();
 		expect(screen.getByRole('columnheader', { name: 'Episode' })).toBeInTheDocument();
-		expect(screen.getAllByRole('columnheader')).toHaveLength(7);
+		expect(screen.getAllByRole('columnheader')).toHaveLength(8);
 	});
 
 	it('titles a scan list "Scanned titles (N)"', () => {
@@ -75,12 +81,26 @@ describe('ReviewTracksTable header', () => {
 		expect(screen.getByRole('heading', { name: 'Scanned titles (1)' })).toBeInTheDocument();
 	});
 
+	it("gives a series' scanned titles no Episode column and no empty trailing column", () => {
+		renderTable({ tracks: [], scanTitles: [scan({ index: 1 })] });
+		expect(screen.queryByRole('columnheader', { name: 'Episode' })).toBeNull();
+		expect(screen.getAllByRole('columnheader').map((h) => h.textContent?.trim())).toEqual([
+			'#',
+			'Title',
+			'Length',
+			'Size',
+			'Include',
+			'Source'
+		]);
+		expect(screen.getAllByRole('cell')).toHaveLength(6);
+	});
+
 	it('calls the first column Name for music and drops the video columns', () => {
 		renderTable({ tracks: [track({ id: 'a' })], isVideo: false, isTv: false, isMusic: true });
 		expect(screen.getByRole('columnheader', { name: 'Name' })).toBeInTheDocument();
 		expect(screen.queryByRole('columnheader', { name: 'Title' })).toBeNull();
 		expect(screen.queryByRole('columnheader', { name: 'Episode' })).toBeNull();
-		expect(screen.getAllByRole('columnheader')).toHaveLength(5);
+		expect(screen.getAllByRole('columnheader')).toHaveLength(6);
 		expect(screen.queryByTitle('Search title')).toBeNull();
 	});
 
@@ -124,7 +144,7 @@ describe('ReviewTracksTable title cell', () => {
 		expect(screen.getByText(/Untitled/)).toHaveTextContent(/^Untitled\s*\(2001\)$/);
 	});
 
-	it('shows "-" for a scanned title, in the title, episode and include cells', () => {
+	it('shows "-" for a scanned title, in the title and include cells', () => {
 		renderTable({ scanTitles: [scan({ index: 3 })] });
 		expect(screen.getAllByText('-')).toHaveLength(3);
 		expect(screen.queryByTitle('Search title')).toBeNull();
@@ -145,7 +165,11 @@ describe('ReviewTracksTable episode cell', () => {
 	it.each([
 		['extra', 'Extra'],
 		['trailer', 'Trailer'],
-		['other', 'Other']
+		['featurette', 'Featurette'],
+		['deleted_scene', 'Deleted scene'],
+		['behind_the_scenes', 'Behind the scenes'],
+		['interview', 'Interview'],
+		['short', 'Short']
 	] as const)('shows a "%s" without an episode number as the %s chip', (role, label) => {
 		renderTable({ tracks: [track({ role })] });
 		expect(screen.getByTestId('track-role')).toHaveTextContent(label);
@@ -184,18 +208,17 @@ describe('ReviewTracksTable episode cell', () => {
 		expect(screen.queryByTestId('track-episode-name')).toBeNull();
 	});
 
-	it('disables the input and marks the row on an excluded track', () => {
+	it('disables the input on an excluded track, without fading the row', () => {
 		renderTable({ tracks: [track({ role: 'episode', excluded: true })] });
 		const input = screen.getByPlaceholderText('--');
 		expect(input).toBeDisabled();
-		expect(input.closest('tr')).toHaveAttribute('data-disabled', 'true');
+		expect(input.closest('tr')).not.toHaveAttribute('data-disabled');
 	});
 
-	it('leaves the input enabled and the row unmarked on an included track', () => {
+	it('leaves the input enabled on an included track', () => {
 		renderTable({ tracks: [track({ role: 'episode' })] });
 		const input = screen.getByPlaceholderText('--');
 		expect(input).toBeEnabled();
-		expect(input.closest('tr')).toHaveAttribute('data-disabled', 'false');
 	});
 });
 
@@ -237,20 +260,69 @@ describe('ReviewTracksTable include cell', () => {
 
 describe('ReviewTracksTable updates', () => {
 	it.each([
-		['3', 3],
-		[' 4 ', 4],
-		['1e2', 100],
-		['', null],
-		['   ', null],
-		['abc', null],
-		['Infinity', null]
-	])('sends episode_number for the input value %j as %j', async (raw, expected) => {
+		['3', { episode_number: 3 }],
+		[' 4 ', { episode_number: 4 }],
+		['', { revert_fields: ['episode_number'] }],
+		['   ', { revert_fields: ['episode_number'] }]
+	])('sends the episode edit for the input value %j as %j', async (raw, expected) => {
 		const onrefresh = vi.fn();
 		renderTable({ job: createJob({ id: 'job_9' }), tracks: [track({ id: 'a', role: 'episode' })], onrefresh });
 		await fireEvent.change(screen.getByPlaceholderText('--'), { target: { value: raw } });
 		expect(mockUpdate).toHaveBeenCalledTimes(1);
-		expect(mockUpdate).toHaveBeenCalledWith('job_9', 'a', { episode_number: expected });
+		expect(mockUpdate).toHaveBeenCalledWith('job_9', 'a', expected);
 		await waitFor(() => expect(onrefresh).toHaveBeenCalledTimes(1));
+	});
+
+	it.each([['1e2'], ['abc'], ['3-4']])('saves nothing for the input value %j and says why', async (raw) => {
+		renderTable({ job: createJob({ id: 'job_9' }), tracks: [track({ id: 'a', role: 'episode' })] });
+		await fireEvent.change(screen.getByPlaceholderText('--'), { target: { value: raw } });
+		expect(mockUpdate).not.toHaveBeenCalled();
+		expect(screen.getByRole('alert')).toHaveTextContent('Enter a whole number, or clear the field');
+	});
+
+	describe('the flat table', () => {
+		const flat = (over: Record<string, unknown> = {}) =>
+			renderTable({
+				job: createJob({ id: 'job_9', disc_type: 'cd', media_type: 'music' }),
+				tracks: [track({ id: 'a', kind: 'audio_track' })],
+				isVideo: false,
+				isTv: false,
+				isMusic: true,
+				...over
+			});
+
+		it('sends the Include change and reloads', async () => {
+			const onrefresh = vi.fn();
+			flat({ onrefresh });
+			await fireEvent.click(screen.getByRole('checkbox', { name: 'Include track 0' }));
+			expect(mockUpdate).toHaveBeenCalledWith('job_9', 'a', { excluded: true });
+			await waitFor(() => expect(onrefresh).toHaveBeenCalledTimes(1));
+		});
+
+		it('says why the Include change failed', async () => {
+			mockUpdate.mockRejectedValueOnce(new Error('nope'));
+			flat();
+			await fireEvent.click(screen.getByRole('checkbox', { name: 'Include track 0' }));
+			expect(await screen.findByText('Failed to update track: nope')).toBeInTheDocument();
+		});
+
+		it('shows a guest Included or Excluded as text', () => {
+			adminStore.set(false);
+			flat({ tracks: [track({ id: 'a', kind: 'audio_track' }), track({ id: 'b', index: 1, excluded: true })] });
+			expect(screen.getByText('Included')).toBeInTheDocument();
+			expect(screen.getByText('Excluded')).toBeInTheDocument();
+			expect(screen.queryByRole('checkbox')).toBeNull();
+		});
+
+		it('labels a copy under its source', () => {
+			flat({
+				tracks: [
+					track({ id: 'a', title_class: 'primary' }),
+					track({ id: 'b', index: 1, source_ref: '1', title_class: 'duplicate', title_class_ref: '0', excluded: true })
+				]
+			});
+			expect(screen.getByTestId('track-class-label')).toHaveTextContent('Copy of #0');
+		});
 	});
 
 	it('sends excluded true when the Include box is unchecked', async () => {
@@ -364,9 +436,9 @@ describe('ReviewTracksTable title search', () => {
 		expect(panel(1)).toBeInTheDocument();
 		expect(panel(2)).toBeInTheDocument();
 
+		await fireEvent.input(screen.getAllByRole('textbox', { name: 'Title' })[0], { target: { value: 'query' } });
 		await fireEvent.click(screen.getAllByText('Search')[0]);
-		await fireEvent.click(await screen.findByText('Picked'));
-		await fireEvent.click(screen.getByText('Apply'));
+		await fireEvent.click(await screen.findByRole('button', { name: 'Use this match' }));
 
 		await waitFor(() => expect(panel(1)).toBeNull());
 		expect(panel(2)).toBeInTheDocument();
@@ -374,10 +446,10 @@ describe('ReviewTracksTable title search', () => {
 		expect(onrefresh).toHaveBeenCalledTimes(1);
 	});
 
-	it('offers Set by hand in the open search panel', async () => {
+	it('offers the Manual title source in the open search panel', async () => {
 		renderTable({ tracks: two() });
 		await fireEvent.click(screen.getByText('Alpha').closest('td')!);
-		expect(screen.getByRole('button', { name: 'Set by hand' })).toBeInTheDocument();
+		expect(screen.getByRole('radio', { name: 'Manual' })).toBeInTheDocument();
 	});
 
 	it('refreshes when Clear Override is used and leaves the search open', async () => {
@@ -397,5 +469,149 @@ describe('ReviewTracksTable title search', () => {
 		await fireEvent.click(screen.getAllByTitle('Close')[1]);
 		expect(panel(2)).toBeNull();
 		expect(panel(1)).toBeInTheDocument();
+	});
+});
+
+describe('ReviewTracksTable title classes', () => {
+	const main = track({
+		id: 'm',
+		index: 0,
+		source_ref: '0',
+		source_file: '00800.mpls',
+		playlist_name: 'FPL_MainFeature',
+		title_class: 'primary'
+	});
+	const decoy = (n: number, o: Partial<TrackView> = {}) =>
+		track({
+			id: `d${n}`,
+			index: n,
+			source_ref: String(n),
+			source_file: `0090${n}.mpls`,
+			title_class: 'decoy',
+			title_class_ref: '0',
+			excluded: true,
+			...o
+		});
+
+	it("names the disc's file and playlist in Source and labels a raw-stream duplicate", () => {
+		renderTable({
+			tracks: [
+				main,
+				track({
+					id: 'x',
+					index: 1,
+					source_ref: '1',
+					source_file: '00294.m2ts',
+					title_class: 'duplicate',
+					title_class_ref: '9'
+				})
+			]
+		});
+		// A copy whose title is not listed stands as a row of its own.
+		expect(screen.getByText('00800.mpls (FPL_MainFeature)')).toBeInTheDocument();
+		expect(screen.getByText(/00294\.m2ts/)).toBeInTheDocument();
+		expect(screen.getByTestId('track-class-label')).toHaveTextContent('Copy of title 9 (stream file)');
+	});
+
+	it('styles an edition label as info and a copy as plain', () => {
+		renderTable({
+			tracks: [
+				main,
+				track({ id: 'e', index: 1, source_ref: '1', title_class: 'edition', duration_seconds: 60 }),
+				track({ id: 'c', index: 2, source_ref: '2', title_class: 'duplicate', title_class_ref: '9' })
+			]
+		});
+		const [edition, copy] = screen.getAllByTestId('track-class-label');
+		expect(edition).toHaveClass('chip-info');
+		expect(copy).not.toHaveClass('chip-info');
+	});
+
+	describe('an episode with decoys and a copy', () => {
+		const episode = track({
+			id: 'ep',
+			index: 0,
+			source_ref: '0',
+			playlist_name: '00800.mpls',
+			title_class: 'primary',
+			role: 'episode',
+			category: 'episode'
+		});
+		const copy = track({
+			id: 'cp',
+			index: 4,
+			source_ref: '4',
+			title_class: 'duplicate',
+			title_class_ref: '0',
+			excluded: true
+		});
+		const tracks = [episode, decoy(1), decoy(2), decoy(3), copy];
+
+		it('folds the leftover decoys under the episode, and keeps its copy as a row with a tick and an episode', () => {
+			renderTable({ tracks });
+			// Two episodes can play the same clips, so the copy may be an episode of its own.
+			expect(screen.getByRole('heading', { name: 'Tracks (2)' })).toBeInTheDocument();
+			expect(screen.getAllByRole('checkbox', { name: /Include track/ })).toHaveLength(2);
+			expect(screen.getByRole('checkbox', { name: 'Include track 4' })).not.toBeChecked();
+			expect(screen.getAllByPlaceholderText('--')).toHaveLength(2);
+			expect(screen.getAllByTestId('track-class-label').map((l) => l.textContent)).toEqual(['Copy of #0']);
+			const lines = screen.getAllByTestId('title-family').map((f) => f.textContent?.replace(/\s+/g, ' ').trim());
+			expect(lines).toEqual([expect.stringContaining('3 decoy playlists')]);
+			expect(lines[0]).not.toContain('copy');
+		});
+
+		it.each([
+			['ticked', { excluded: false }],
+			['given an episode number', { episode_number: 2 }]
+		])('gives a decoy that was %s its own row', (_n, over) => {
+			renderTable({ tracks: [episode, { ...decoy(1), ...over }, decoy(2)] });
+			expect(screen.getByRole('heading', { name: 'Tracks (2)' })).toBeInTheDocument();
+			expect(screen.getByRole('checkbox', { name: 'Include track 1' })).toBeInTheDocument();
+			expect(screen.getByTestId('title-family')).toHaveTextContent('1 decoy playlist');
+		});
+
+		it.each(['angle', 'view', 'subset', 'variant'] as const)(
+			'keeps a title classed %s of an episode as a row, not a version of the film',
+			(title_class) => {
+				const other = track({ id: 'v', index: 5, source_ref: '5', title_class, title_class_ref: '0', excluded: true });
+				renderTable({ tracks: [episode, other] });
+				expect(screen.getByRole('heading', { name: 'Tracks (2)' })).toBeInTheDocument();
+				expect(screen.getAllByPlaceholderText('--')).toHaveLength(2);
+				expect(screen.queryByTestId('title-family')).toBeNull();
+			}
+		);
+
+		it('offers Keep this one in the family of an episode, which is not the film', async () => {
+			renderTable({ tracks });
+			const family = screen.getAllByTestId('title-family').find((f) => f.dataset.kind === 'left-out')!;
+			await fireEvent.click(within(family).getAllByRole('button')[0]);
+			// The three decoys: any of them can be kept in its place. The copy is a row of its own.
+			expect(within(family).getAllByRole('button', { name: 'Keep this one' })).toHaveLength(3);
+			expect(within(family).queryByRole('button', { name: 'Use as the film' })).toBeNull();
+		});
+
+		it('offers Use as the film in the family of a main title', async () => {
+			renderTable({ tracks: [{ ...episode, role: 'main', category: 'main' }, decoy(1)] });
+			const family = screen.getByTestId('title-family');
+			await fireEvent.click(within(family).getAllByRole('button')[0]);
+			expect(within(family).getByRole('button', { name: 'Use as the film' })).toBeInTheDocument();
+		});
+
+		it('keeps the episode number input working, on the episode and on its copy', async () => {
+			renderTable({ tracks: tracks.map((t) => (t.id === 'cp' ? { ...t, excluded: false } : t)) });
+			const [first, second] = screen.getAllByPlaceholderText('--');
+			await fireEvent.change(first, { target: { value: '3' } });
+			expect(mockUpdate).toHaveBeenCalledWith('job_1', 'ep', { episode_number: 3 });
+			await fireEvent.change(second, { target: { value: '4' } });
+			expect(mockUpdate).toHaveBeenCalledWith('job_1', 'cp', { episode_number: 4 });
+		});
+
+		it('puts not content in a group of its own, out of the episode table', async () => {
+			const loop = track({ id: 'lp', index: 9, source_ref: '9', title_class: 'loop', unrippable: true });
+			renderTable({ tracks: [...tracks, loop] });
+			expect(screen.getByRole('heading', { name: 'Tracks (2)' })).toBeInTheDocument();
+			await fireEvent.click(screen.getByRole('button', { name: /Not content/ }));
+			expect(screen.getByTestId('title-group-not-content')).toHaveTextContent('Loop');
+			expect(screen.getByTestId('title-group-not-content')).toHaveTextContent("Can't rip");
+		});
 	});
 });

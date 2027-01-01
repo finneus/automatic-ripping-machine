@@ -1,7 +1,7 @@
 """Each module imports on its own in a fresh interpreter, as the container imports `arm_backend.main` at start-up.
 
 Inside the suite most modules are already loaded by earlier tests, so an import cycle that only bites in one load
-order (identity -> metadata -> identity) passes every test and still stops the backend from starting.
+order (identify -> metadata -> identify) passes every test and still stops the backend from starting.
 """
 
 import os
@@ -10,13 +10,13 @@ import sys
 
 import pytest
 
-# Both ends of the identity <-> metadata imports, and the entry point the container runs.
+# The packages that import one another, and the entry point the container runs.
 _MODULES = (
     "arm_backend.main",
-    "arm_backend.identity.sources.label_parser",
-    "arm_backend.identity.sources.registry",
+    "arm_backend.identify.orchestrator",
     "arm_backend.metadata",
-    "arm_backend.metadata.dispatcher",
+    "arm_backend.title_map_service",
+    "arm_backend.version_policy",
 )
 
 

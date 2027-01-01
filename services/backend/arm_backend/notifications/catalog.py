@@ -18,7 +18,12 @@ logger = logging.getLogger("arm_backend.notifications.catalog")
 
 # Args every apprise plugin inherits — never user-facing. `format` is
 # intentionally NOT blocked (text/html/markdown is a meaningful choice).
-_BLOCKED_ARGS = frozenset({"verify", "rto", "cto", "store", "tz", "overflow", "emojis"})
+# `optional` would report a failed delivery as SUCCESS; `retry`/`wait`
+# repeat a send inside the sequential dispatch loop; `redirect` is an HTTP
+# transport knob like `verify`/`rto`/`cto`.
+_BLOCKED_ARGS = frozenset(
+    {"verify", "redirect", "rto", "cto", "store", "tz", "overflow", "emojis", "retry", "wait", "optional"}
+)
 
 FEATURED_SERVICES = [
     "discord",
@@ -74,20 +79,6 @@ def _service_id(plugin_cls: Any) -> str | None:
     return str(scheme)
 
 
-def _targets_field(plugin_cls: Any) -> dict[str, Any] | None:
-    """The recipients field (Telegram chat ids, ntfy topics, ...) as a `to` query arg; None when the plugin has none.
-
-    Recipients are an optional `targets` path token, so the required-token list never shows them, and apprise only
-    offers them as a query arg through the `to` alias, which the alias filter drops. Without this field a Telegram
-    channel can only be saved without a chat id and fails with "There were not Telegram chat_ids to notify"."""
-    args = plugin_cls.template_args or {}
-    tokens = plugin_cls.template_tokens or {}
-    if args.get("to", {}).get("alias_of") != "targets" or "targets" not in tokens:
-        return None
-    label = str(tokens["targets"].get("name", "Targets"))
-    return {"key": "to", "label": f"{label} (comma-separated)", "type": "string", "private": False, "required": False}
-
-
 # Apprise's wiki page for a service, for a plugin that names no setup page.
 _APPRISE_WIKI_PAGE = "https://github.com/caronc/apprise/wiki/Notify_{service_id}"
 
@@ -95,6 +86,22 @@ _APPRISE_WIKI_PAGE = "https://github.com/caronc/apprise/wiki/Notify_{service_id}
 def _setup_url(plugin_cls: Any, service_id: str) -> str:
     """Apprise's own setup page for the service (``setup_url``), else its wiki page."""
     return str(getattr(plugin_cls, "setup_url", None) or _APPRISE_WIKI_PAGE.format(service_id=service_id))
+
+
+def _targets_field(plugin_cls: Any) -> dict[str, Any] | None:
+    """The recipients field (Telegram chat ids, ntfy topics, ...) as a `to` query arg; None when the plugin has none
+    or requires them, as its required fields then ask for them.
+
+    Recipients are an optional `targets` path token, so the required-token list never shows them, and apprise only
+    offers them as a query arg through the `to` alias, which the alias filter drops. Without this field a Telegram
+    channel can only be saved without a chat id and fails with "There were not Telegram chat_ids to notify"."""
+    args = plugin_cls.template_args or {}
+    tokens = plugin_cls.template_tokens or {}
+    targets = tokens.get("targets")
+    if args.get("to", {}).get("alias_of") != "targets" or targets is None or targets.get("required"):
+        return None
+    label = str(targets.get("name", "Targets"))
+    return {"key": "to", "label": f"{label} (comma-separated)", "type": "string", "private": False, "required": False}
 
 
 def _build_service_entry(plugin_cls: Any) -> dict[str, Any] | None:

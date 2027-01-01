@@ -74,7 +74,7 @@ export function isManualMode(d: Pick<DriveView, 'drive_mode'>, globalAutoRip: bo
 
 /** How many prescan override fields are set on the drive. */
 export function prescanOverrideCount(d: DriveView): number {
-	return [d.prescan_timeout].filter((v) => v != null).length;
+	return [d.prescan_timeout, d.scan_idle_timeout_seconds].filter((v) => v != null).length;
 }
 
 export function serialLabel(d: DriveView): { text: string; warn: boolean } {
@@ -114,4 +114,16 @@ export function connectionLabel(d: DriveView): string | null {
 		default:
 			return null;
 	}
+}
+
+export const CANCEL_SCAN_LABEL = 'Cancel scan';
+
+/**
+ * The label of the drive card's Cancel button, or null when there is nothing to cancel: only while the ripper reports
+ * a pre-job scan on a loaded drive that has no job and a reachable ripper.
+ */
+export function cancelScanLabel(d: DriveView): string | null {
+	const canCancel =
+		d.scanning && d.media_status === 'loaded' && !hasLiveJob(d) && !isDriveDetached(d) && !isRipperOfflinePresent(d);
+	return canCancel ? CANCEL_SCAN_LABEL : null;
 }

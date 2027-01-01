@@ -1,6 +1,7 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 
-vi.mock('$lib/api/client', () => ({
+vi.mock('$lib/api/client', async (importOriginal) => ({
+	buildQuery: (await importOriginal<typeof import('$lib/api/client')>()).buildQuery,
 	apiFetch: vi.fn().mockResolvedValue({}),
 	apiFetchResponse: vi.fn().mockResolvedValue({ data: [], headers: new Headers() }),
 	post: vi.fn().mockResolvedValue({})
@@ -13,6 +14,7 @@ import {
 	fetchAllJobs,
 	fetchJob,
 	abandonJob,
+	cancelJobTranscodes,
 	deleteJob,
 	bulkDeleteJobs,
 	searchMetadata,
@@ -23,7 +25,12 @@ import {
 	triggerManual,
 	startWaitingJob,
 	pauseWaitingJob,
-	ripAgain
+	ripAgain,
+	acceptIdentitySuggestion,
+	retryTrackStage,
+	cancelTrackRip,
+	retryTitlesRead,
+	ripWholeDisc
 } from '../jobs';
 
 const mockApiFetch = vi.mocked(apiFetch);
@@ -67,22 +74,36 @@ describe('simple job endpoints', () => {
 	});
 
 	it('abandonJob POSTs /api/jobs/{id}/abandon', async () => {
-		await abandonJob('job_1');
+		await abandonJob('job_1', null);
 		expect(mockApiFetch).toHaveBeenCalledWith('/api/jobs/job_1/abandon', { method: 'POST' });
 	});
 
+	it('cancelJobTranscodes POSTs /api/jobs/{id}/cancel-transcodes', async () => {
+		await cancelJobTranscodes('job_1');
+		expect(mockApiFetch).toHaveBeenCalledWith('/api/jobs/job_1/cancel-transcodes', { method: 'POST' });
+	});
+
 	it('deleteJob DELETEs /api/jobs/{id}', async () => {
-		await deleteJob('job_1');
+		await deleteJob('job_1', null);
 		expect(mockApiFetch).toHaveBeenCalledWith('/api/jobs/job_1', { method: 'DELETE' });
 	});
 
-	it('deleteJob passes delete_raw query', async () => {
-		await deleteJob('job_1', true);
-		expect(mockApiFetch).toHaveBeenCalledWith('/api/jobs/job_1?delete_raw=true', { method: 'DELETE' });
+	it.each([true, false])('sends delete_raw=%s with an abandon, a delete and a bulk delete', async (deleteRaw) => {
+		await abandonJob('job_1', deleteRaw);
+		await deleteJob('job_1', deleteRaw);
+		await bulkDeleteJobs({ status: 'failed' }, deleteRaw);
+		expect(mockApiFetch.mock.calls).toEqual([
+			['/api/jobs/job_1/abandon', { method: 'POST', body: JSON.stringify({ delete_raw: deleteRaw }) }],
+			[`/api/jobs/job_1?delete_raw=${deleteRaw}`, { method: 'DELETE' }],
+			[
+				`/api/jobs?delete_raw=${deleteRaw}`,
+				{ method: 'DELETE', body: JSON.stringify({ job_ids: null, status: 'failed' }) }
+			]
+		]);
 	});
 
 	it('bulkDeleteJobs DELETEs /api/jobs with job_ids/status body', async () => {
-		await bulkDeleteJobs({ job_ids: ['job_1', 'job_2'], status: 'failed' });
+		await bulkDeleteJobs({ job_ids: ['job_1', 'job_2'], status: 'failed' }, null);
 		expect(mockApiFetch).toHaveBeenCalledWith('/api/jobs', {
 			method: 'DELETE',
 			body: JSON.stringify({ job_ids: ['job_1', 'job_2'], status: 'failed' })
@@ -142,10 +163,43 @@ describe('job/track edits via bulk-PATCH', () => {
 	});
 });
 
+describe('retryTrackStage', () => {
+	it('POSTs /api/jobs/{job}/tracks/{track}/stage/retry', async () => {
+		await retryTrackStage('job_1', 'trk_1');
+		expect(vi.mocked(post)).toHaveBeenCalledWith('/api/jobs/job_1/tracks/trk_1/stage/retry');
+	});
+});
+
+describe('retryTitlesRead', () => {
+	it('POSTs /api/jobs/{id}/titles/retry', async () => {
+		await retryTitlesRead('job_1');
+		expect(mockPost).toHaveBeenCalledWith('/api/jobs/job_1/titles/retry');
+	});
+});
+
+describe('ripWholeDisc', () => {
+	it.each(['data', 'iso'] as const)('POSTs /api/jobs/{id}/rip-whole-disc with copy_as %s', async (copyAs) => {
+		await ripWholeDisc('job_1', copyAs);
+		expect(mockPost).toHaveBeenCalledWith('/api/jobs/job_1/rip-whole-disc', { copy_as: copyAs });
+	});
+});
+
 describe('ripAgain', () => {
 	it('POSTs /api/jobs/{id}/rip-again', async () => {
 		await ripAgain('job_1');
 		expect(mockApiFetch).toHaveBeenCalledWith('/api/jobs/job_1/rip-again', { method: 'POST' });
+	});
+});
+
+describe('acceptIdentitySuggestion', () => {
+	it('POSTs /api/jobs/{id}/identity/accept with no body for the held match', async () => {
+		await acceptIdentitySuggestion('job_1');
+		expect(mockPost).toHaveBeenCalledWith('/api/jobs/job_1/identity/accept', undefined);
+	});
+
+	it('sends a shortlist row as alternative', async () => {
+		await acceptIdentitySuggestion('job_1', 2);
+		expect(mockPost).toHaveBeenCalledWith('/api/jobs/job_1/identity/accept', { alternative: 2 });
 	});
 });
 
@@ -229,5 +283,12 @@ describe('fetchAllJobs', () => {
 		const all = await fetchAllJobs();
 		expect(mockApiFetchResponse).toHaveBeenCalledTimes(2);
 		expect(all.total).toBe(500);
+	});
+});
+
+describe('cancelTrackRip', () => {
+	it('posts to the track cancel-rip URL', async () => {
+		await cancelTrackRip('job_1', 'trk_2');
+		expect(mockApiFetch).toHaveBeenCalledWith('/api/jobs/job_1/tracks/trk_2/cancel-rip', { method: 'POST' });
 	});
 });

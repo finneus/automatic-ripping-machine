@@ -15,10 +15,13 @@
 	import SkeletonCard from '../shared/SkeletonCard.svelte';
 	import IsoSourceChip from '../drives/IsoSourceChip.svelte';
 	import { jobLive } from '$lib/stores/job-live.svelte';
-	import { progressSample, ripStageWords } from '$lib/jobs/progress';
+	import { watchJobLive } from '$lib/stores/job-live-watch.svelte';
+	import { progressSample } from '$lib/jobs/progress';
 	import { slide } from 'svelte/transition';
 	import { isAdmin } from '$lib/stores/auth';
 	import { cancelIsoRip } from '$lib/api/iso';
+	import { abandonJob, cancelJobTranscodes } from '$lib/api/jobs';
+	import ConfirmDialog from '../shared/ConfirmDialog.svelte';
 	import { addToast } from '$lib/stores/toast.svelte';
 	import type { DriveSummary } from '$lib/api/dashboard';
 	import { liveSource } from '$lib/drives/summary';
@@ -27,36 +30,46 @@
 		job?: JobView;
 		/** The dashboard record for this job's drive. */
 		drive?: DriveSummary | null;
+		/** Called after a cancel lands, so the dashboard refetches at once. */
+		onrefresh?: () => void;
 	}
 
-	let { job, drive = null }: Props = $props();
+	let { job, drive = null, onrefresh }: Props = $props();
 	// Set while a virtual drive is reading its ISO or folder: the row shows
 	// the source chip and the admin Cancel.
 	let isoDrive = $derived(liveSource(drive));
 
-	// Re-watch exactly when the id or status changes, not on other field updates.
-	let watchId = $derived(job?.id);
-	let watchStatus = $derived(job?.status);
-	$effect(() => {
-		const id = watchId;
-		const status = watchStatus;
-		if (id === undefined || status === undefined) return;
-		return jobLive.watch({ id, status });
-	});
+	watchJobLive(() => job);
 
+	// The row's one cancel in flight (ISO, rip or transcode): the buttons share the busy flag.
 	let cancelling = $state(false);
 
-	async function handleCancelIso() {
-		if (!job?.drive_id) return;
+	// Runs one cancel: the busy flag, the refetch on success and the error toast. The card stays on a
+	// failure; the toast tells the operator why (e.g. 409 once the rip ended).
+	async function runCancel(send: () => Promise<unknown>) {
 		cancelling = true;
 		try {
-			await cancelIsoRip(job.drive_id);
+			await send();
+			onrefresh?.();
 		} catch (e) {
-			// The card stays; tell the operator why (e.g. 409 once the rip ended).
 			addToast({ tone: 'error', title: 'Cancel failed', body: errorMessage(e, 'Unknown error') });
 		} finally {
 			cancelling = false;
 		}
+	}
+
+	function handleCancelIso() {
+		const driveId = job?.drive_id;
+		if (!driveId) return;
+		return runCancel(() => cancelIsoRip(driveId, null));
+	}
+
+	// The cancel waiting on its confirm dialog.
+	let confirming = $state<'rip' | 'transcode' | null>(null);
+
+	function handleCancelJob(id: string, kind: 'rip' | 'transcode') {
+		confirming = null;
+		return runCancel(() => (kind === 'rip' ? abandonJob(id, null) : cancelJobTranscodes(id)));
 	}
 
 	let expanded = $state(false);
@@ -82,6 +95,8 @@
 	{@const sample = progressSample(job, live)}
 	{@const ripped = job.rip_progress?.tracks_done ?? 0}
 	{@const total = job.rip_progress?.tracks_total ?? 0}
+	{@const canCancelRip = !isoDrive && job.status === 'ripping' && job.actions.can_abandon}
+	{@const canCancelTranscode = job.actions.can_cancel_transcode}
 	<!-- svelte-ignore a11y_click_events_have_key_events -->
 	<div
 		class="card card-status job-active-row"
@@ -133,7 +148,7 @@
 					>
 					{#if job.disc_type}
 						<span class="inline-flex items-center gap-0.5 job-active-row-disc-pill">
-							<DiscTypeIcon disctype={job.disc_type} size="h-3 w-3" />
+							<DiscTypeIcon disctype={job.disc_type} size="h-3 w-3" decorative />
 							{discTypeLabel(job.disc_type)}
 						</span>
 					{/if}
@@ -162,6 +177,27 @@
 						title="Cancel the rip and remove the virtual drive"
 					>
 						{cancelling ? 'Cancelling...' : 'Cancel'}
+					</button>
+				{/if}
+
+				{#if $isAdmin && canCancelRip}
+					<button
+						type="button"
+						onclick={() => (confirming = 'rip')}
+						disabled={cancelling}
+						class="btn btn-danger btn-sm shrink-0"
+					>
+						{cancelling ? 'Cancelling...' : 'Cancel rip'}
+					</button>
+				{/if}
+				{#if $isAdmin && canCancelTranscode}
+					<button
+						type="button"
+						onclick={() => (confirming = 'transcode')}
+						disabled={cancelling}
+						class="btn btn-danger btn-sm shrink-0"
+					>
+						{cancelling ? 'Cancelling...' : 'Cancel transcode'}
 					</button>
 				{/if}
 
@@ -197,10 +233,25 @@
 		<!-- Expanded detail -->
 		{#if expanded}
 			<div transition:slide={{ duration: 200 }} class="job-active-row-expanded">
-				<ActiveJobRowDetails {job} {typeConfig} {active} stageWords={ripStageWords(live.rip?.phase ?? null)} />
+				<ActiveJobRowDetails {job} {typeConfig} />
 			</div>
 		{/if}
 	</div>
+{/if}
+
+{#if confirming && job}
+	{@const kind = confirming}
+	<ConfirmDialog
+		open
+		title={kind === 'rip' ? 'Cancel rip' : 'Cancel transcode'}
+		message={kind === 'rip'
+			? `Cancel the rip of "${job.title || job.id}"?`
+			: `Cancel the transcodes of job "${job.title || job.id}"?`}
+		confirmLabel={kind === 'rip' ? 'Cancel rip' : 'Cancel transcode'}
+		variant="danger"
+		onconfirm={() => handleCancelJob(job.id, kind)}
+		oncancel={() => (confirming = null)}
+	/>
 {/if}
 
 <style>

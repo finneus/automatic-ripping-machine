@@ -15,7 +15,7 @@ from arm_backend.track_selection import TrackSelectionError, select_tracks
 from arm_backend.ws.authz import _split
 from arm_backend.ws.hub import WSHub
 from arm_common import DiscType, RipPreset, MediaType, TrackSelection
-from arm_common.enums import IdentificationMode, OutputMode
+from arm_common.enums import OutputMode
 from arm_common.schemas import ScanResult
 
 
@@ -87,16 +87,11 @@ def _preset() -> RipPreset:
         media_type=MediaType.MOVIE,
         is_builtin=True,
         track_selection=TrackSelection.ALL_TRACKS,
-        identification_mode=IdentificationMode.SKIP,
         output_mode=OutputMode.TRACKS,
     )
 
 
-def test_select_tracks_on_an_unreadable_disc_says_what_to_do() -> None:
-    """A scan that read nothing leaves the type unknown; the reason ends up on the failed job, so it says what to do."""
-    from arm_backend.track_selection import UNREADABLE_DISC
-
+def test_select_tracks_unsupported_disc_type_raises() -> None:
     scan = ScanResult(disc_type=DiscType.UNKNOWN, titles=[])
-    with pytest.raises(TrackSelectionError) as excinfo:
+    with pytest.raises(TrackSelectionError, match="cannot select tracks for disc_type"):
         select_tracks("job_01JZXR7K3M5Q8N4VWA00000001", scan, _preset())
-    assert str(excinfo.value) == UNREADABLE_DISC

@@ -46,7 +46,7 @@ export interface DashboardData {
 	db_available: boolean;
 	arm_online: boolean;
 	active_jobs: JobView[];
-	// Physical optical drives only (Decision 11) — a virtual (ISO) drive row
+	// Physical optical drives only — a virtual (ISO) drive row
 	// isn't a drive an operator can plug/unplug, so it never counts here.
 	drives_online: number;
 	// drive id -> summary for EVERY drive, retired ones included, so a
@@ -57,9 +57,8 @@ export interface DashboardData {
 	preparing: IsoPreparing[];
 	notification_count: number;
 	ripping_enabled: boolean;
-	// The review hold (config hold_for_review). While paused with it on, new discs are
-	// held for review rather than refused, so the header names the pause that way.
-	review_hold?: boolean;
+	// Config hold_for_review (Review first): paused discs park for review instead of being refused.
+	hold_for_review: boolean;
 	makemkv_key_valid: boolean | null;
 	makemkv_key_checked_at: string | null;
 	transcoder_online: boolean;
@@ -78,6 +77,7 @@ export const STICKY_FIELDS = [
 	'drives',
 	'notification_count',
 	'ripping_enabled',
+	'hold_for_review',
 	'review_wait_seconds'
 ] as const satisfies readonly (keyof DashboardData)[];
 
@@ -208,7 +208,7 @@ export async function fetchDashboardSnapshot(): Promise<DashboardSnapshot> {
 		preparing,
 		notification_count: notifications === null ? null : (notifications.unseen ?? 0),
 		ripping_enabled: config === null ? null : !config.ripping_paused,
-		review_hold: config?.hold_for_review === true,
+		hold_for_review: config === null ? null : config.hold_for_review,
 		review_wait_seconds: config === null ? null : (config.manual_wait_seconds ?? 60),
 		makemkv_key_valid: config?.makemkv_key_valid ?? null,
 		makemkv_key_checked_at: config?.makemkv_key_checked_at ?? null,

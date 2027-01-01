@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import gc
 import logging
 import threading
 from pathlib import Path
+from typing import Any
 
 from arm_ripper.rip import hashing
 from arm_ripper.rip.title_hasher import TitleHasher, _transfer_rate
@@ -61,31 +63,6 @@ async def test_cancel_stops_the_hashing_thread_mid_file(tmp_path: Path, monkeypa
     assert chunks <= 2
 
 
-async def test_hashing_off_reports_each_title_at_once_without_reading_it(tmp_path: Path, monkeypatch) -> None:
-    """ARM_HASH_TITLES=false: no re-read; each title gets None and finish has nothing left to verify."""
-    import arm_ripper.rip.title_hasher as title_hasher
-
-    async def must_not_hash(*_a, **_k):
-        raise AssertionError("hashing is off")
-
-    monkeypatch.setattr(title_hasher, "sha256_file", must_not_hash)
-    hasher = TitleHasher(hash_files=False)
-    digests: list[str | None] = []
-
-    async def then(digest: str | None) -> None:
-        digests.append(digest)
-
-    hasher.submit(tmp_path / "t00.mkv", 10_000, then)
-    progress: list[tuple[int, int, float | None]] = []
-
-    async def on_progress(done: int, total: int, rate: float | None) -> None:
-        progress.append((done, total, rate))
-
-    await hasher.finish(on_progress)
-    assert digests == [None]
-    assert hasher._bytes_total == 0
-
-
 async def test_hashing_on_reports_the_digest(tmp_path: Path) -> None:
     path = tmp_path / "t00.mkv"
     path.write_bytes(b"abc")
@@ -125,3 +102,34 @@ async def test_hash_done_and_verify_lines_are_debug(tmp_path: Path, caplog) -> N
         await hasher.finish()
     lines = {r.getMessage().split()[0]: r.levelno for r in caplog.records}
     assert lines == {"sha256": logging.DEBUG, "verifying": logging.DEBUG}
+
+
+async def test_a_failed_report_ends_the_wait_once_and_leaves_no_unretrieved_exception(tmp_path: Path) -> None:
+    """The failure reaches the caller while another file is still waiting, and asyncio has nothing left to log."""
+    unretrieved: list[dict[str, Any]] = []
+    asyncio.get_running_loop().set_exception_handler(lambda _loop, context: unretrieved.append(context))
+    path = tmp_path / "t00.mkv"
+    path.write_bytes(b"abc")
+    hasher = TitleHasher()
+
+    async def gives_up(digest: str | None) -> None:
+        raise RuntimeError("backend gone")
+
+    async def never(digest: str | None) -> None:
+        await asyncio.Event().wait()
+
+    hasher.submit(path, 3, gives_up)
+    hasher.submit(path, 3, never)
+    # Not `pytest.raises`: it keeps the traceback, and with it every future of `finish`, alive past the collection.
+    error = ""
+    try:
+        await asyncio.wait_for(hasher.finish(), timeout=5)
+    except RuntimeError as exc:
+        error = str(exc)
+    assert error == "backend gone"
+    hasher.cancel()
+    del hasher  # its tasks hold the exception, whose traceback reaches back into `finish`
+    await asyncio.sleep(0.05)
+    gc.collect()
+    await asyncio.sleep(0)
+    assert unretrieved == []

@@ -259,6 +259,76 @@ out="$( (prepare_storage "$ro") 2>&1 || true)"
 has "storage: an unwritable folder is an error" "is not writable" "$out"
 check "storage: a folder outside arm keeps its mode" "555" "$(stat -c '%a' "$ro")"
 
+# --- config: staging folder ---------------------------------------------------
+new_install staging
+check "staging: no flag and no saved answer means the default (empty)" "" \
+    "$(pick_storage "staging" "" ARM_HOST_STAGING_PATH "" </dev/null)"
+check "staging: a flag wins" "/mnt/nas/staging" \
+    "$(pick_storage "staging" "/mnt/nas/staging" ARM_HOST_STAGING_PATH "" </dev/null)"
+# Enter at the prompt (under a pty, so pick_storage asks) keeps the empty default:
+# the answer is empty, so the file holds only the exit status.
+cat > "${TMPROOT}/pty-pick.sh" <<EOF
+export ARMCTL_SOURCE_ONLY=1
+source "${DEPLOY}/armctl.sh"
+ARM_DIR="${ARM_DIR}"; armctl_settings
+pick_storage "staging (empty = <raw>/.staging)" "" ARM_HOST_STAGING_PATH "" > "${TMPROOT}/pty-pick.out"
+echo "rc=\$?" >> "${TMPROOT}/pty-pick.out"
+EOF
+if command -v script >/dev/null 2>&1 && command -v timeout >/dev/null 2>&1; then
+    printf '\r' | timeout 10 script -qec "bash ${TMPROOT}/pty-pick.sh" /dev/null >/dev/null 2>&1 || true
+    check "staging: Enter at the prompt accepts the empty default" "rc=0" "$(cat "${TMPROOT}/pty-pick.out" 2>/dev/null)"
+else
+    echo "skip - staging: Enter at the prompt (needs util-linux script and timeout)"
+fi
+printf 'ARM_HOST_STAGING_PATH=/mnt/saved-staging\n' > "${ENV_FILE}"
+check "staging: a saved answer becomes the default" "/mnt/saved-staging" \
+    "$(pick_storage "staging" "" ARM_HOST_STAGING_PATH "" </dev/null)"
+check "staging: offload without a staging folder is an error" "yes" \
+    "$( (PROFILE=offload; STAGING_PATH=""; require_offload_staging) >/dev/null 2>&1 || echo yes )"
+check "staging: offload with a staging folder is accepted" "ok" \
+    "$( (PROFILE=offload; RAW_PATH=/mnt/r; STAGING_PATH=/mnt/nas/s; require_offload_staging; echo ok) 2>&1 )"
+check "staging: offload with staging inside raw is an error" "yes" \
+    "$( (PROFILE=offload; RAW_PATH=/mnt/r; STAGING_PATH=/mnt/r/stage; require_offload_staging) >/dev/null 2>&1 || echo yes )"
+check "staging: offload with staging equal to raw is an error" "yes" \
+    "$( (PROFILE=offload; RAW_PATH=/mnt/r/; STAGING_PATH=/mnt/r; require_offload_staging) >/dev/null 2>&1 || echo yes )"
+check "staging: offload with staging beside raw is accepted" "ok" \
+    "$( (PROFILE=offload; RAW_PATH=/mnt/r; STAGING_PATH=/mnt/r2; require_offload_staging; echo ok) 2>&1 )"
+check "staging: a local profile may leave it empty" "ok" \
+    "$( (PROFILE=full; STAGING_PATH=""; require_offload_staging; echo ok) 2>&1 )"
+
+check "staging: unset, the host path is .staging inside raw" "/mnt/r/.staging" \
+    "$(RAW_PATH=/mnt/r; STAGING_PATH=""; staging_host_path)"
+check "staging: a chosen folder is the host path" "/mnt/nas/s" \
+    "$(RAW_PATH=/mnt/r; STAGING_PATH=/mnt/nas/s; staging_host_path)"
+RAW_PATH="${ARM_DIR}/raw"; STAGING_PATH=""
+( prepare_storage "${RAW_PATH}"; prepare_staging )
+check "staging: the default folder inside raw is left to the backend" "no" \
+    "$( [[ -e "${RAW_PATH}/.staging" ]] && echo yes || echo no )"
+STAGING_PATH="${TMPROOT}/staging-nas/s"
+( prepare_staging )
+check "staging: a chosen folder is created" "yes" "$( [[ -d "${STAGING_PATH}" ]] && echo yes || echo no )"
+STAGING_PATH=""
+
+# --- detect: network filesystem warning for raw ------------------------------
+# stat is stubbed in a subshell to print the filesystem type under test.
+raw_warn() {  # <fs type> [raw path]: stderr of warn_raw_network_fs, plus its rc
+    ( FS_TYPE="$1"; stat() { printf '%s\n' "${FS_TYPE}"; }; warn_raw_network_fs "${2-${TMPROOT}}"; echo "rc=$?" ) 2>&1
+}
+for t in nfs nfs4 cifs smb2 smbfs fuse.sshfs 9p; do
+    has "raw warning: ${t} warns" "is on a network filesystem (${t})" "$(raw_warn "$t")"
+done
+has "raw warning: it never refuses" "rc=0" "$(raw_warn nfs)"
+lacks "raw warning: ext4 is silent" "WARNING\|!" "$(raw_warn ext4)"
+check "raw warning: ext4 prints only the rc" "rc=0" "$(raw_warn ext4)"
+check "raw warning: an unset raw path is silent" "rc=0" "$(raw_warn nfs "")"
+check "fs_type_of: reads the nearest existing ancestor" "${TMPROOT}" \
+    "$( stat() { [[ "$4" == "${TMPROOT}" ]] && printf '%s' "$4"; }; fs_type_of "${TMPROOT}/not/yet/created" )"
+check "fs_type_of: a real folder has a type" "yes" "$( [[ -n "$(fs_type_of "${TMPROOT}")" ]] && echo yes || echo no )"
+check "up: warns about a network raw folder and still goes on" "yes" \
+    "$( (new_install upwarn; printf 'ARM_HOST_RAW_PATH=/mnt/nas/raw\n' >> "${ENV_FILE}"
+        stat() { echo nfs; }; stack_up() { echo STARTED; }; finish_up() { :; }
+        out="$(cmd_up 2>&1)"; [[ "${out}" == *"network filesystem (nfs)"* && "${out}" == *STARTED* ]] && echo yes ) )"
+
 # --- config: profile ----------------------------------------------------------
 new_install profile-choice; : > "${ENV_FILE}"
 check "profile: a flag wins" "ripper-only" "$( (PROFILE_ARG=ripper-only; choose_profile >/dev/null </dev/null; echo "${PROFILE}") )"
@@ -281,6 +351,11 @@ ov="$(cat "${HOST_OVERLAY}")"
 has "overlay quotes a path with spaces" '      - "/media/sam/My Passport/rips:/raw"' "$ov"
 has "overlay mounts the media folder" '      - "/mnt/nas/media:/media"' "$ov"
 lacks "overlay: no published port without offload" "ports:" "$ov"
+lacks "overlay: no staging mount when staging is unset" "/staging" "$ov"
+STAGING_PATH="/mnt/nas/arm staging"; write_host_overlay
+has "overlay: a staging folder is mounted at /staging" '      - "/mnt/nas/arm staging:/staging"' "$(cat "${HOST_OVERLAY}")"
+STAGING_PATH=""; write_host_overlay
+lacks "overlay: clearing staging removes the mount" "/staging" "$(cat "${HOST_OVERLAY}")"
 PROFILE=offload; REMOTE_BACKEND_URL="https://192.168.0.68:8080"; write_host_overlay
 ov="$(cat "${HOST_OVERLAY}")"
 has "overlay: offload publishes the callback port" '      - "8080:8443"' "$ov"
@@ -299,7 +374,7 @@ env_case() {
         ARMCTL_RELEASE_DIR="${REL}"
         PROFILE="$2"; RIPPER_ONLY=0
         if [[ "$2" == ripper-only ]]; then RIPPER_ONLY=1; fi
-        RAW_PATH="/r"; MEDIA_PATH="/m"; ISO_PATH="/i"; ARM_IMAGE_TAG_DEFAULT="v3.1.0"; IMAGE_PREFIX_ARG=""
+        RAW_PATH="/r"; MEDIA_PATH="/m"; ISO_PATH="/i"; STAGING_PATH="${ENV_STAGING:-}"; ARM_IMAGE_TAG_DEFAULT="v3.1.0"; IMAGE_PREFIX_ARG=""
         REMOTE_DOCKER_HOST="ssh://sam@192.168.0.92"; REMOTE_BACKEND_URL="https://192.168.0.68:8080"
         REMOTE_TRANSCODE_PUID=1001; REMOTE_TRANSCODE_PGID=1000
         REMOTE_GPUS='[{"vendor":"nvenc","device_path":"nvidia://0","encoder_kinds":[]}]'; REMOTE_RENDER_GID=""
@@ -319,6 +394,9 @@ has "env: readable by the owner only" "MODE=600" "$e"
 has "env: profile is recorded" "ARMCTL_PROFILE=full" "$e"
 has "env: full box is transcode-capable" "ARM_TRANSCODE_CAPABLE=true" "$e"
 has "env: raw path is absolute" "ARM_HOST_RAW_PATH=/r" "$e"
+lacks "env: no staging key without a staging folder" "ARM_HOST_STAGING_PATH=" "$(grep -v '^#' <<<"$e")"
+has "env: a staging folder is written" "ARM_HOST_STAGING_PATH=/mnt/s" "$(ENV_STAGING=/mnt/s env_case env-staging full)"
+lacks "env: clearing staging removes the key on a re-run" "ARM_HOST_STAGING_PATH=" "$(grep -v '^#' <<<"$(env_case env-staging full keep)")"
 has "env: ISO library path is absolute" "ARM_HOST_ISO_LIBRARY_PATH=/i" "$e"
 has "env: logs path is absolute" "ARM_HOST_LOGS_PATH=${TMPROOT}/env-full/arm/logs" "$e"
 has "env: certs path is the local folder" "ARM_HOST_CERTS_PATH=${TMPROOT}/env-full/arm/certs" "$e"
@@ -583,9 +661,88 @@ has "path link: a failed ln keeps the full path" "CMD=${TMPROOT}/plink-lnfail/ar
 has "path link: a failed ln is recorded" "could not create" "$out"
 chmod -R u+w "${TMPROOT}/plink-lnfail" 2>/dev/null || true
 
+# --- certificate folders in .env ------------------------------------------------
+# certs_install <name>: an install folder with a real CA and backend certificate.
+certs_install() {
+    new_install "$1"
+    mkdir -p "${ARM_DIR}/certs"
+    ARM_CERTS_DIR="${ARM_DIR}/certs"
+    ensure_ca >/dev/null
+    make_leaf arm-backend >/dev/null
+}
+certs_install certs-ok
+good="${ARM_DIR}/certs"
+check "certs: a folder with the CA that signed the backend certificate has no problem" "" "$(certs_dir_problem "${good}")"
+has "certs: a missing folder is named" "does not exist" "$(certs_dir_problem "${TMPROOT}/nowhere")"
+mkdir -p "${TMPROOT}/empty-certs"
+has "certs: a folder without arm-ca.crt is named" "has no arm-ca.crt" "$(certs_dir_problem "${TMPROOT}/empty-certs")"
+certs_install certs-other
+other="${ARM_DIR}/certs"
+mkdir -p "${TMPROOT}/mixed"; cp "${good}/arm-backend.crt" "${TMPROOT}/mixed/"; cp "${other}/arm-ca.crt" "${TMPROOT}/mixed/"
+has "certs: a CA that did not sign the backend certificate is named" "did not sign" "$(certs_dir_problem "${TMPROOT}/mixed")"
+
+# certs_check <install> <profile> <host path> <ripper path>: certs_env_problems for an .env with those paths.
+certs_check() {
+    (
+        new_install "$1"; PROFILE="$2"
+        env_set ARM_HOST_CERTS_PATH "$3"
+        if [[ -n "${4:-}" ]]; then env_set ARM_RIPPER_CERTS_PATH "$4"; fi
+        certs_env_problems
+    )
+}
+check "certs: a local install on its own folder is clean" "" "$(certs_check certs-c1 full "${good}")"
+has "certs: another stack's CA on a local install is named" "did not sign" "$(certs_check certs-c2 full "${TMPROOT}/mixed")"
+has "certs: differing ripper and transcoder folders are flagged" "must be the same folder" "$(certs_check certs-c3 full "${good}" "${other}")"
+check "certs: offload leaves the remote transcoder folder to its own check" "" "$(certs_check certs-c4 offload /remote/certs "${good}")"
+has "certs: offload still needs the local ripper folder to hold the CA" "does not exist" "$(certs_check certs-c5 offload /remote/certs /nowhere)"
+has "certs: offload without a ripper folder is named" "ARM_RIPPER_CERTS_PATH is not set" "$(certs_check certs-c6 offload /remote/certs)"
+
+# reconcile_certs_env <install> <profile> <host path> <assume> <tty 0|1> <keep? answer y|n>
+certs_reconcile() {
+    (
+        new_install "$1"; PROFILE="$2"; ARMCTL_ASSUME="$4"; SKIPPED=()
+        env_set ARM_HOST_CERTS_PATH "$3"
+        local tty="$5" keep="$6"
+        stdin_is_tty() { [[ "${tty}" -eq 1 ]]; }
+        confirm() { [[ "${keep}" == y ]]; }
+        reconcile_certs_env >/dev/null
+        echo "KEEP=${KEEP_CERTS_ENV} SKIPPED=${#SKIPPED[@]}"
+    )
+}
+check "certs: an .env on this install's folder asks nothing" "KEEP=0 SKIPPED=0" "$(new_install certs-r0 >/dev/null; certs_reconcile certs-r0 full "${TMPROOT}/certs-r0/arm/certs" ask 1 y)"
+check "certs: unattended, a wrong folder is fixed" "KEEP=0 SKIPPED=0" "$(certs_reconcile certs-r1 full /other/certs ask 0 n)"
+check "certs: --yes fixes a wrong folder without asking" "KEEP=0 SKIPPED=0" "$(certs_reconcile certs-r2 full /other/certs yes 1 y)"
+check "certs: a terminal can choose to keep the wrong folder" "KEEP=1 SKIPPED=1" "$(certs_reconcile certs-r3 full /other/certs ask 1 y)"
+check "certs: a terminal that declines keeping fixes the folder" "KEEP=0 SKIPPED=0" "$(certs_reconcile certs-r4 full /other/certs ask 1 n)"
+# certs_stale_ripper <install>: certs_env_stale for an .env whose transcoder folder is this install's and whose ripper folder is another's.
+certs_stale_ripper() {
+    ( new_install "$1"; PROFILE=full; env_set ARM_HOST_CERTS_PATH "${TMPROOT}/$1/arm/certs"; env_set ARM_RIPPER_CERTS_PATH /other/certs
+      certs_env_stale )
+}
+check "certs: a stale ripper folder alone is named" "ARM_RIPPER_CERTS_PATH=/other/certs" "$(certs_stale_ripper certs-r5)"
+
+# A re-run on an .env from another stack: write_env points both settings at this install.
+certs_rewrite() {
+    ( new_install "$1"; env_set ARM_HOST_CERTS_PATH /other/certs; env_set ARM_RIPPER_CERTS_PATH /other/certs
+      PROFILE=full; KEEP_CERTS_ENV="${2:-0}"; write_certs_env; cat "${ENV_FILE}" )
+}
+has "certs: a re-run repoints the transcoder folder" "ARM_HOST_CERTS_PATH=${TMPROOT}/certs-w1/arm/certs" "$(certs_rewrite certs-w1)"
+lacks "certs: a re-run drops the ripper override on a local install" "ARM_RIPPER_CERTS_PATH" "$(certs_rewrite certs-w1)"
+has "certs: a kept .env is left alone" "ARM_HOST_CERTS_PATH=/other/certs" "$(certs_rewrite certs-w2 1)"
+
+# verify_certs_env stops the install on a bad folder, warns when the user kept it.
+verify_case() {
+    ( new_install "$1"; PROFILE=full; KEEP_CERTS_ENV="$3"; env_set ARM_HOST_CERTS_PATH "$2"
+      set +e; ( verify_certs_env ) 2>&1; echo "rc=$?" )
+}
+has "certs: verify passes on this install's folder" "rc=0" "$(verify_case certs-v1 "${good}" 0)"
+has "certs: verify stops on a CA that did not sign" "rc=1" "$(verify_case certs-v2 "${TMPROOT}/mixed" 0)"
+has "certs: verify names the problem" "did not sign" "$(verify_case certs-v2 "${TMPROOT}/mixed" 0)"
+has "certs: a kept folder only warns" "rc=0" "$(verify_case certs-v3 "${TMPROOT}/mixed" 1)"
+
 # --- install flow -------------------------------------------------------------
 echo v3.1.0 > "${REL}/VERSION"
-FLOW_STEPS=(ensure_docker refuse_second_stack acquire_lock ensure_layout choose_storage ensure_ca write_host_overlay ensure_nvidia_container_toolkit install_udev_rule link_armctl stack_up finish_up offload_completion_report)
+FLOW_STEPS=(ensure_docker refuse_second_stack acquire_lock ensure_layout choose_storage ensure_ca reconcile_certs_env verify_certs_env write_host_overlay ensure_nvidia_container_toolkit install_udev_rule link_armctl stack_up finish_up offload_completion_report)
 # flow <install name> [install args...]: run cmd_install with every stage
 # replaced by a recorder; print the order, then the parsed answers.
 flow() {
@@ -608,14 +765,14 @@ flow() {
         # Standalone, with errexit on: errexit is ignored in any conditional
         # context, which would hide a failing stage.
         set +e
-        ( set -e; cmd_install "$@"; echo "ASSUME=${ARMCTL_ASSUME} RAW=${RAW_ARG} MEDIA=${MEDIA_ARG} ISO=${ISO_ARG} PREFIX=${IMAGE_PREFIX_ARG} TAG=${ARM_IMAGE_TAG_DEFAULT}" >> "${log_file}"; echo "ARGV=${ARMCTL_ARGV[*]}" >> "${log_file}" ) </dev/null >"${TMPROOT}/flow.out" 2>&1
+        ( set -e; cmd_install "$@"; echo "ASSUME=${ARMCTL_ASSUME} RAW=${RAW_ARG} MEDIA=${MEDIA_ARG} ISO=${ISO_ARG} STAGING=${STAGING_ARG} PREFIX=${IMAGE_PREFIX_ARG} TAG=${ARM_IMAGE_TAG_DEFAULT}" >> "${log_file}"; echo "ARGV=${ARMCTL_ARGV[*]}" >> "${log_file}" ) </dev/null >"${TMPROOT}/flow.out" 2>&1
         echo "rc=$?" >> "${log_file}"
         set -e
         tr '\n' ';' < "${log_file}"
     )
 }
 check "install: full box runs every stage in order" \
-    "banner v3.1.0;choose_profile full;ensure_docker;refuse_second_stack;acquire_lock;ensure_layout;choose_storage;ensure_ca;make_leaf arm-backend;make_leaf arm-db;make_leaf arm-ui localhost testhost;write_env;write_host_overlay;ensure_nvidia_container_toolkit;install_udev_rule;link_armctl;stack_up;finish_up;ASSUME=ask RAW= MEDIA= ISO= PREFIX= TAG=v3.1.0;ARGV=install --profile full;rc=0;" \
+    "banner v3.1.0;choose_profile full;ensure_docker;refuse_second_stack;acquire_lock;ensure_layout;choose_storage;ensure_ca;make_leaf arm-backend;make_leaf arm-db;make_leaf arm-ui localhost testhost;reconcile_certs_env;write_env;verify_certs_env;write_host_overlay;ensure_nvidia_container_toolkit;install_udev_rule;link_armctl;stack_up;finish_up;ASSUME=ask RAW= MEDIA= ISO= STAGING= PREFIX= TAG=v3.1.0;ARGV=install --profile full;rc=0;" \
     "$(flow flow-full)"
 ui_sans_out="$(
     hostname() {
@@ -640,9 +797,9 @@ lacks "install: ripper-only has no offload walkthrough" "setup_remote_offload" "
 lacks "install: no second banner after the docker group restart" "banner" "$(ARMCTL_SG_REEXEC=1 flow flow-regroup)"
 out="$(flow flow-nostart --no-start)"
 lacks "install: --no-start does not start the stack" "stack_up" "$out"
-has "install: --no-start still configures" "write_env;write_host_overlay;" "$out"
-out="$(flow flow-flags --yes --raw-path /r --media-path=/m --iso-library-path /i --image-prefix ghcr.io/fork)"
-has "install: flags are parsed in both --x v and --x=v forms" "ASSUME=yes RAW=/r MEDIA=/m ISO=/i PREFIX=ghcr.io/fork TAG=v3.1.0;" "$out"
+has "install: --no-start still configures" "write_env;verify_certs_env;write_host_overlay;" "$out"
+out="$(flow flow-flags --yes --raw-path /r --media-path=/m --iso-library-path /i --staging-path /s --image-prefix ghcr.io/fork)"
+has "install: flags are parsed in both --x v and --x=v forms" "ASSUME=yes RAW=/r MEDIA=/m ISO=/i STAGING=/s PREFIX=ghcr.io/fork TAG=v3.1.0;" "$out"
 out="$(flow flow-decline --no-host-changes)"
 has "install: --no-host-changes declines host changes" "ASSUME=no " "$out"
 set +e; out="$( (set -e; new_install flow-bad; ARMCTL_RELEASE_DIR="${REL}"; ARMCTL_ARGV=(install); cmd_install --bogus) 2>&1 )"; set -e
@@ -702,10 +859,19 @@ unattended_offload_install() {
     REMOTE_RUN=(false)
     BACKEND_RUNNING_TEST=(false)
     ARMCTL_ARGV=(install)
+    local staging_flag=(--staging-path "${ARM_DIR}/shared-staging")
+    [[ "${UNATTENDED_NO_STAGING:-}" == 1 ]] && staging_flag=()
     cmd_install --profile offload --offload-host ssh://sam@192.168.0.92 \
-        --offload-backend-url https://192.168.0.68:8080 --no-host-changes --no-start
+        --offload-backend-url https://192.168.0.68:8080 --no-host-changes --no-start \
+        "${staging_flag[@]}"
     echo "INSTALL REACHED THE END"
 }
+set +e
+out="$( ( set -e; UNATTENDED_NO_STAGING=1 unattended_offload_install nostaging ) </dev/null 2>&1 )"
+rc=$?
+set -e
+check "unattended offload install without --staging-path: fails" "1" "$rc"
+has "unattended offload install without --staging-path: says why" "needs a staging folder" "$out"
 set +e
 out="$( ( set -e; unattended_offload_install eof ) </dev/null 2>&1 )"
 rc=$?
@@ -714,8 +880,12 @@ check "unattended offload install, stdin at end-of-input: exits 0" "0" "$rc"
 has "unattended offload install: reaches the end" "INSTALL REACHED THE END" "$out"
 has "unattended offload install: the completion table runs" "Remote offload verification (ssh://sam@192.168.0.92)" "$out"
 has "unattended offload install: the table shows the failed ssh row" "ssh + docker access ......... FAIL" "$out"
+has "unattended offload install: folder access is skipped without the image" "data path access ............ SKIPPED" "$out"
 has "unattended offload install: the table shows the failed CA row" "CA fingerprint .............. FAIL" "$out"
 has "unattended offload install: the table shows the failed image row" "transcode image ............. FAIL" "$out"
+has "unattended offload install: the table shows the failed data paths row" "data paths .................. FAIL" "$out"
+# Transcoders ship their logs over REST, so no logs folder is needed on the remote.
+lacks "unattended offload install: no logs folder is required on the remote" "${TMPROOT}/unattended-eof/arm/logs" "$(grep -i missing <<<"$out")"
 has "unattended offload install: the summary lists the skipped host changes" "skipped during this install" "$out"
 has "unattended offload install: .env records the offload host" "ARM_TRANSCODE_DOCKER_HOST=ssh://sam@192.168.0.92" "$(cat "${TMPROOT}/unattended-eof/arm/.armctl/.env")"
 # stdin an open pipe that never reaches end-of-input (a FIFO opened read-write).
@@ -1174,6 +1344,38 @@ out="$(upgrade_case upg-badver v3.2.0 ok --version ../.. --bundle /tmp/b.tar.gz)
 has "upgrade: a path-like --version is refused" "is not a valid release tag" "$out"
 has "upgrade: a path-like --version exits 2" "rc=2" "$out"
 lacks "upgrade: a path-like --version fetches nothing" "fetch " "$out"
+
+# --- offload folder access as the transcoder's uid:gid ---------------------------
+# The remote gets one shell-quoted command string over ssh; the fake records it
+# and answers as the probe container would.
+access_case() {  # access_case <answer> <rc> -> verify_offload_access's result
+    ( fake_remote() { printf '%s' "$1" > "${TMPROOT}/access.cmd"; printf '%s\n' "$ACCESS_ANSWER"; return "$ACCESS_RC"; }
+      REMOTE_RUN=(fake_remote); ACCESS_ANSWER="$1"; ACCESS_RC="$2"
+      verify_offload_access "arm-transcode:v3.9.9" "1001:1000" \
+          "/nfs/My Passport/staging" "/nfs/media" )
+}
+check "offload access: a probe that can read and write passes" "PASS" "$(access_case PASS 0)"
+cmd="$(cat "${TMPROOT}/access.cmd")"
+has "offload access: runs as the transcoder's uid:gid" "--user 1001:1000" "$cmd"
+has "offload access: no network for the probe" "--network none" "$cmd"
+has "offload access: staging is mounted read-only, quoted for the remote shell" '/nfs/My\ Passport/staging:/staging:ro' "$cmd"
+has "offload access: media is mounted read-write" "/nfs/media:/media " "$cmd"
+lacks "offload access: logs is not mounted (transcoders ship logs over REST)" ":/logs" "$cmd"
+has "offload access: uses the transcode image" "arm-transcode:v3.9.9" "$cmd"
+check "offload access: names what the uid:gid cannot do" "FAIL read:staging write:media" "$(access_case 'FAIL read:staging write:media' 0)"
+check "offload access: a probe that cannot run is FAIL_RUN" "FAIL_RUN" "$(access_case 'Unable to find image' 125)"
+# The remote parses the command string back into the same words.
+eval "set -- $cmd"
+check "offload access: the quoted command keeps the staging mount as one word" "/nfs/My Passport/staging:/staging:ro" "$(for a in "$@"; do [[ "$a" == *:/staging:ro ]] && printf '%s' "$a"; done)"
+probe_word="${*: -1}"
+# The remote's login shell may be dash: no bash-only $'...' quoting.
+lacks "offload access: the command has no bash-only \$'...' quoting" "\$'" "$cmd"
+if command -v dash >/dev/null 2>&1; then
+    # shellcheck disable=SC2016  # $a is expanded by dash, not here
+    dash_words="$(dash -c "for a in $cmd; do printf '%s\n' \"\$a\"; done")"
+    has "offload access: dash reads the staging mount as one word" "/nfs/My Passport/staging:/staging:ro" "$dash_words"
+    check "offload access: dash reads the probe script unchanged" "$probe_word" "$(tail -n1 <<<"$dash_words")"
+fi
 
 # --- dispatch -----------------------------------------------------------------
 rc=0; (ARM_DIR="${TMPROOT}/settings/arm"; current_uid() { echo 1000; }; armctl_main frobnicate) >/dev/null 2>&1 || rc=$?

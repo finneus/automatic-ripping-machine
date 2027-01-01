@@ -11,6 +11,7 @@
 	import {
 		SCREEN_TABS,
 		fieldFromHash,
+		sessionsTargetFromHash,
 		fieldTab,
 		orderedConfigGroups,
 		settingsTabLabel,
@@ -27,7 +28,7 @@
 	import DrivesSettings from '$lib/components/settings/DrivesSettings.svelte';
 	import ConfirmDialog from '$lib/components/shared/ConfirmDialog.svelte';
 	import SystemSettings from '$lib/components/settings/SystemSettings.svelte';
-	import { setTranscodeRuntimeEnabled } from '$lib/stores/config';
+	import { setRemoveRawOnAbandon, setRemoveRawOnDelete, setTranscodeRuntimeEnabled } from '$lib/stores/config';
 	import NotificationsSettings from '$lib/components/settings/NotificationsSettings.svelte';
 	import TranscodingSettings from '$lib/components/settings/TranscodingSettings.svelte';
 	import ToastHost from '$lib/components/layout/ToastHost.svelte';
@@ -59,15 +60,20 @@
 	const transcodingGroup = $derived(group('Transcoding'));
 	const defaultsGroup = $derived(group('Defaults'));
 	const drivesGroup = $derived(group('Drives'));
+	const notificationsGroup = $derived(group('Notifications'));
 
 	let activeTab = $state<Tab>(tabFromHash(window.location.hash));
 
 	// Deep link: `#<tab>/<field key>` (e.g. the header's Key dot points at
 	// #Keys/makemkv_key). The field is scrolled into view, focused and
 	// briefly highlighted once its tab has rendered. The field's own schema
-	// group wins over the hash's tab, so an old link (#Metadata/tmdb_api_key)
+	// group wins over the hash's tab, so an old link (#Metadata/<field key>)
 	// still lands on the tab that now holds the field.
 	let pendingField = $state<string | null>(fieldFromHash(window.location.hash));
+
+	// A link to a session or preset (`#sessions/session=<id>`) opens its builder or
+	// sidebar. It follows the address: a hash change replaces it and a tab click drops it.
+	let sessionsTarget = $state(sessionsTargetFromHash(window.location.hash));
 
 	// A deep link to a Defaults field opens the Sessions tab on its Defaults view.
 	const sessionsView = $derived(
@@ -148,6 +154,8 @@
 
 	function setTab(tab: Tab) {
 		activeTab = tab;
+		// A tab click leaves the link behind, so coming back to Sessions opens the list.
+		sessionsTarget = null;
 		programmaticHashChange = true;
 		window.location.hash = tab;
 		loadTabData(tab);
@@ -169,6 +177,7 @@
 			const tab = tabFromHash(window.location.hash);
 			activeTab = tab;
 			pendingField = fieldFromHash(window.location.hash);
+			sessionsTarget = sessionsTargetFromHash(window.location.hash);
 			loadTabData(tab);
 			// Reset scroll to top when switching tabs
 			document.querySelector('main')?.scrollTo(0, 0);
@@ -190,6 +199,18 @@
 		loaded.foldSaved(payload);
 		if ('transcode_enabled' in payload) {
 			setTranscodeRuntimeEnabled(Boolean(payload.transcode_enabled));
+		}
+	}
+
+	// Same for the raw-files settings on the Ripping tab, which the delete
+	// and abandon confirmations describe.
+	function onSchemaTabSaved(payload: Record<string, unknown>) {
+		loaded.foldSaved(payload);
+		if ('remove_raw_on_delete' in payload) {
+			setRemoveRawOnDelete(Boolean(payload.remove_raw_on_delete));
+		}
+		if ('remove_raw_on_abandon' in payload) {
+			setRemoveRawOnAbandon(Boolean(payload.remove_raw_on_abandon));
 		}
 	}
 </script>
@@ -244,7 +265,7 @@
 			 data-page-section-title heading. -->
 			{#each [identificationGroup, keysGroup, rippingGroup].filter((g) => g !== undefined) as g (g.name)}
 				<div hidden={activeTab !== g.name} data-page-section>
-					<SchemaConfigForm group={g} config={settings.config} onsaved={loaded.foldSaved} />
+					<SchemaConfigForm group={g} config={settings.config} onsaved={onSchemaTabSaved} />
 				</div>
 			{/each}
 
@@ -260,9 +281,11 @@
 				<div class="space-y-6" data-page-section>
 					<SessionsArea
 						{defaultsGroup}
+						{transcodingGroup}
 						config={settings.config}
 						onsave={loaded.saveSetting}
 						initialView={sessionsView}
+						linkTarget={sessionsTarget}
 					/>
 				</div>
 			{/if}
@@ -272,6 +295,9 @@
 				<NotificationsSettings
 					enabled={Boolean(settings.config?.notifications_enabled)}
 					ontoggle={(next) => loaded.toggleSetting('notifications_enabled', next)}
+					group={notificationsGroup}
+					config={settings.config}
+					onsaved={loaded.foldSaved}
 				/>
 			{/if}
 

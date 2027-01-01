@@ -61,6 +61,11 @@ def test_engine_pings_a_pooled_connection_before_use(captured_ctx: list[ssl.SSLC
     assert eng.pool._pre_ping is True
 
 
+def test_engine_passes_the_pool_sizes_on(captured_ctx: list[ssl.SSLContext]) -> None:
+    eng = _build_engine("postgresql://u:p@h/db", pool_size=4, max_overflow=8)
+    assert eng.pool.size() == 4 and eng.pool._pre_ping is True
+
+
 def test_already_qualified_url_not_rewritten(captured_ctx: list[ssl.SSLContext]) -> None:
     """A `postgresql+asyncpg://` URL doesn't start with `postgresql://`,
     so the rewrite branch is skipped (30->33)."""

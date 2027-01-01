@@ -79,6 +79,7 @@ def _build_controller(
             device_path=handle,
             default_min_length_seconds=settings.ARM_MIN_LENGTH_SECONDS,
             hash_titles=settings.ARM_HASH_TITLES,
+            probe_timeout_seconds=settings.ARM_PROBE_TIMEOUT_SECONDS,
             resolution_timeout=None,
         )
     return JobController(
@@ -88,6 +89,7 @@ def _build_controller(
         device_path=handle,
         default_min_length_seconds=settings.ARM_MIN_LENGTH_SECONDS,
         hash_titles=settings.ARM_HASH_TITLES,
+        probe_timeout_seconds=settings.ARM_PROBE_TIMEOUT_SECONDS,
     )
 
 

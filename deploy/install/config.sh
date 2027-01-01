@@ -13,10 +13,12 @@ PROFILE_ARG=""
 RAW_ARG=""
 MEDIA_ARG=""
 ISO_ARG=""
+STAGING_ARG=""
 IMAGE_PREFIX_ARG=""
 RAW_PATH=""
 MEDIA_PATH=""
 ISO_PATH=""
+STAGING_PATH=""
 
 valid_profile() {
     [[ "$1" == full || "$1" == ripper-only || "$1" == offload ]]
@@ -47,7 +49,7 @@ choose_profile() {
             read -rp "  Choice [${def}]: " reply
             case "${reply:-${def}}" in
                 1|full)        PROFILE=full; break ;;
-                2|ripper-only) PROFILE=ripper-only; break ;;
+                2|ripper-only) PROFILE="ripper-only"; break ;;
                 3|offload)     PROFILE=offload; break ;;
                 *) printf '    ! enter 1, 2 or 3\n' >&2 ;;
             esac
@@ -99,7 +101,8 @@ pick_storage() {
     while true; do
         read -rp "  Folder for ${label} [${def}]: " reply
         reply="${reply:-${def}}"
-        if valid_storage_path "${reply}"; then
+        # Empty only when the default is: an empty default is a valid answer.
+        if [[ -z "${reply}" ]] || valid_storage_path "${reply}"; then
             printf '%s' "${reply}"
             return 0
         fi
@@ -123,6 +126,20 @@ prepare_storage() {
     fi
 }
 
+# The host folder mounted at /staging: the chosen one, else `.staging` inside
+# raw, the same default the backend computes.
+staging_host_path() {
+    printf '%s' "${STAGING_PATH:-${RAW_PATH}/.staging}"
+}
+
+# A chosen staging folder must exist before the stack starts, or Docker creates
+# it as root and the backend cannot write to it. The default, `.staging` inside
+# raw, is reached through /raw and the backend creates it.
+prepare_staging() {
+    [[ -n "${STAGING_PATH}" ]] || return 0
+    prepare_storage "${STAGING_PATH}"
+}
+
 # The ISO library is only ever read (the backend mounts it read-only), so unlike
 # the other folders it need not be writable: a read-only NAS share is fine.
 prepare_iso_library() {
@@ -143,12 +160,30 @@ choose_storage() {
     RAW_PATH="$(pick_storage "raw rips" "${RAW_ARG}" ARM_HOST_RAW_PATH "${ARM_DIR}/raw")"
     MEDIA_PATH="$(pick_storage "finished media" "${MEDIA_ARG}" ARM_HOST_MEDIA_PATH "${ARM_DIR}/media")"
     ISO_PATH="$(pick_storage "ISO library" "${ISO_ARG}" ARM_HOST_ISO_LIBRARY_PATH "${ARM_DIR}/iso-library")"
+    STAGING_PATH="$(pick_storage "staging (empty = <raw>/.staging)" "${STAGING_ARG}" ARM_HOST_STAGING_PATH "")"
+    require_offload_staging
     prepare_storage "${RAW_PATH}"
+    warn_raw_network_fs "${RAW_PATH}"
     prepare_storage "${MEDIA_PATH}"
     prepare_iso_library "${ISO_PATH}"
+    prepare_staging
     okline "raw rips:       ${RAW_PATH}"
     okline "finished media: ${MEDIA_PATH}"
     okline "ISO library:    ${ISO_PATH}"
+    okline "staging:        $(staging_host_path)"
+}
+
+# A remote transcoder reads staged tracks from storage it shares with this
+# host, and cannot reach this host's raw folder, so offload needs a staging
+# folder, and one outside raw.
+require_offload_staging() {
+    [[ "${PROFILE}" == offload ]] || return 0
+    [[ -n "${STAGING_PATH}" ]] \
+        || err "the offload profile needs a staging folder on storage shared with the transcode host: pass --staging-path <dir>"
+    case "${STAGING_PATH%/}/" in
+        "${RAW_PATH%/}/"*)
+            err "the offload profile needs a staging folder outside the raw folder ${RAW_PATH}: the transcode host never sees raw" ;;
+    esac
 }
 
 # env_merge_new_keys <example> <env>: append every KEY=value line of the
@@ -230,6 +265,11 @@ write_env() {
     # in. armctl can be run from anywhere, so they are always written in full.
     env_set ARM_HOST_RAW_PATH "${RAW_PATH}"
     env_set ARM_HOST_MEDIA_PATH "${MEDIA_PATH}"
+    if [[ -n "${STAGING_PATH}" ]]; then
+        env_set ARM_HOST_STAGING_PATH "${STAGING_PATH}"
+    else
+        env_unset ARM_HOST_STAGING_PATH
+    fi
     env_set ARM_HOST_ISO_LIBRARY_PATH "${ISO_PATH}"
     env_set ARM_HOST_LOGS_PATH "${ARM_DIR}/logs"
     if [[ -z "$(env_file_value ARM_ALLOWED_ORIGINS)" ]]; then
@@ -249,24 +289,130 @@ write_env() {
         env_set ARM_TRANSCODE_PUID "${REMOTE_TRANSCODE_PUID}"
         env_set ARM_TRANSCODE_PGID "${REMOTE_TRANSCODE_PGID}"
         env_set ARM_TRANSCODE_SSH_DIR "${ARM_DIR}/ssh"
-        # Transcoders run on the remote daemon and mount certs from ITS path;
-        # rippers run on this host and need the local folder.
-        env_set ARM_HOST_CERTS_PATH "$(offload_certs_path "${REMOTE_DOCKER_HOST}")"
-        env_set ARM_RIPPER_CERTS_PATH "${ARM_DIR}/certs"
         env_set ARM_GPUS "${REMOTE_GPUS:-[]}"
         env_set ARM_RENDER_GID "${REMOTE_RENDER_GID:-}"
     else
         for key in ARM_TRANSCODE_DOCKER_HOST ARM_TRANSCODE_BACKEND_URL ARM_TRANSCODE_PUID \
-                   ARM_TRANSCODE_PGID ARM_TRANSCODE_SSH_DIR ARM_RIPPER_CERTS_PATH; do
+                   ARM_TRANSCODE_PGID ARM_TRANSCODE_SSH_DIR; do
             env_unset "${key}"
         done
-        env_set ARM_HOST_CERTS_PATH "${ARM_DIR}/certs"
         refresh_arm_gpus
         env_set ARM_RENDER_GID "$(detect_render_gid || true)"
     fi
+    write_certs_env
 }
 
-# The per-install compose overlay: where raw rips and finished media live,
+# The certs folders the containers mount the CA from. Transcoders mount
+# ARM_HOST_CERTS_PATH, rippers ARM_RIPPER_CERTS_PATH (else the same folder).
+# Both must hold this install's CA. With offload the transcoders run on the
+# remote daemon and mount certs from ITS path, so the two differ by design.
+# KEEP_CERTS_ENV=1 (see reconcile_certs_env) leaves the user's values alone.
+write_certs_env() {
+    [[ "${KEEP_CERTS_ENV:-0}" -eq 1 ]] && return 0
+    if [[ "${PROFILE}" == offload ]]; then
+        env_set ARM_HOST_CERTS_PATH "$(offload_certs_path "${REMOTE_DOCKER_HOST}")"
+        env_set ARM_RIPPER_CERTS_PATH "${ARM_DIR}/certs"
+    else
+        env_set ARM_HOST_CERTS_PATH "${ARM_DIR}/certs"
+        env_unset ARM_RIPPER_CERTS_PATH
+    fi
+}
+
+stdin_is_tty() { [[ -t 0 ]]; }
+
+# certs_env_stale: print each certs setting of an existing .env that names a
+# folder other than this install's (one "KEY=value" per line). The remote
+# ARM_HOST_CERTS_PATH of the offload profile is not this host's to judge.
+certs_env_stale() {
+    local want="${ARM_DIR}/certs" host ripper
+    host="$(env_file_value ARM_HOST_CERTS_PATH)"
+    ripper="$(env_file_value ARM_RIPPER_CERTS_PATH)"
+    if [[ "${PROFILE}" != offload && -n "${host}" && "$(realpath -m "${host}")" != "$(realpath -m "${want}")" ]]; then
+        printf 'ARM_HOST_CERTS_PATH=%s\n' "${host}"
+    fi
+    if [[ -n "${ripper}" && "$(realpath -m "${ripper}")" != "$(realpath -m "${want}")" ]]; then
+        printf 'ARM_RIPPER_CERTS_PATH=%s\n' "${ripper}"
+    fi
+}
+
+# On a re-run, an .env that names another folder for the certs (another
+# stack's, say) gives the transcoders a CA that did not sign this backend's
+# certificate: every transcoder then fails its TLS handshake. Offer to point
+# them at this install's folder. Unattended runs fix it, as every run did
+# before; a terminal can decline, which keeps the values and leaves the
+# check after write_env to warn.
+reconcile_certs_env() {
+    local stale line
+    KEEP_CERTS_ENV=0
+    [[ -f "${ENV_FILE}" ]] || return 0
+    stale="$(certs_env_stale)"
+    [[ -n "${stale}" ]] || return 0
+    warnline "the existing .env points at certificates that are not this install's (${ARM_CERTS_DIR}):"
+    while IFS= read -r line; do log "  ${line}"; done <<<"${stale}"
+    if [[ "${ARMCTL_ASSUME}" != yes ]] && stdin_is_tty \
+        && confirm "Keep these values instead of pointing them at ${ARM_CERTS_DIR}?"; then
+        KEEP_CERTS_ENV=1
+        SKIPPED+=("certificate paths in .env (kept: transcoders may fail TLS verification)")
+        return 0
+    fi
+    log "pointing them at ${ARM_CERTS_DIR}"
+}
+
+# certs_dir_problem <dir>: what is wrong with a certs folder, or nothing.
+certs_dir_problem() {
+    local dir="$1"
+    if [[ ! -d "${dir}" ]]; then
+        printf 'the certs folder %s does not exist' "${dir}"
+    elif [[ ! -f "${dir}/arm-ca.crt" ]]; then
+        printf 'the certs folder %s has no arm-ca.crt' "${dir}"
+    elif [[ ! -f "${dir}/arm-backend.crt" ]]; then
+        printf 'the certs folder %s has no arm-backend.crt' "${dir}"
+    elif ! openssl verify -CAfile "${dir}/arm-ca.crt" "${dir}/arm-backend.crt" >/dev/null 2>&1; then
+        printf 'the arm-ca.crt in %s did not sign the backend certificate beside it' "${dir}"
+    fi
+}
+
+# certs_env_problems: print what is wrong with the certs folders the .env now
+# names, one line each. The folders rippers and (without offload) transcoders
+# mount must hold the CA that signed the backend's certificate, and be the
+# same folder.
+certs_env_problems() {
+    local host ripper dir problem
+    host="$(env_file_value ARM_HOST_CERTS_PATH)"
+    ripper="$(env_file_value ARM_RIPPER_CERTS_PATH)"
+    if [[ "${PROFILE}" == offload ]]; then
+        host=""
+    elif [[ -n "${ripper}" && "$(realpath -m "${ripper}")" != "$(realpath -m "${host}")" ]]; then
+        printf 'ARM_RIPPER_CERTS_PATH (%s) and ARM_HOST_CERTS_PATH (%s) differ; with local transcoding they must be the same folder\n' \
+            "${ripper}" "${host}"
+    fi
+    for dir in "${host}" "${ripper}"; do
+        [[ -n "${dir}" ]] || continue
+        problem="$(certs_dir_problem "${dir}")"
+        [[ -z "${problem}" ]] || printf '%s\n' "${problem}"
+    done | sort -u
+    [[ "${PROFILE}" == offload && -z "${ripper}" ]] && printf 'ARM_RIPPER_CERTS_PATH is not set\n'
+    return 0
+}
+
+# Check the written .env: stop on a certs setting that would give transcoders
+# or rippers the wrong CA, unless the user chose to keep it (then warn).
+verify_certs_env() {
+    local problems line
+    problems="$(certs_env_problems)"
+    if [[ -z "${problems}" ]]; then
+        okline "certificate folders in .env hold this install's CA"
+        return 0
+    fi
+    if [[ "${KEEP_CERTS_ENV:-0}" -eq 1 ]]; then
+        while IFS= read -r line; do warnline "${line}"; done <<<"${problems}"
+        return 0
+    fi
+    while IFS= read -r line; do failline "${line}"; done <<<"${problems}"
+    err "the certificate settings in ${ENV_FILE} are wrong (above); fix them and run the installer again"
+}
+
+# The per-install compose overlay: where raw rips, finished media and (when set) staging live,
 # and, for offload, the ssh folder and the published callback port. It is
 # rewritten in full each time, so a changed answer never leaves a stale entry.
 # Compose replaces a template mount that targets the same container path.
@@ -281,6 +427,9 @@ write_host_overlay() {
         printf '    volumes:\n'
         printf '      - "%s:/raw"\n' "${RAW_PATH}"
         printf '      - "%s:/media"\n' "${MEDIA_PATH}"
+        if [[ -n "${STAGING_PATH}" ]]; then
+            printf '      - "%s:/staging"\n' "${STAGING_PATH}"
+        fi
         if [[ "${PROFILE}" == offload ]]; then
             printf '      - "%s:/home/arm/.ssh:ro"\n' "${ARM_DIR}/ssh"
             printf '    ports:\n'

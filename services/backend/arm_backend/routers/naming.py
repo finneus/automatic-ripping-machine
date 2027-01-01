@@ -12,18 +12,21 @@ from arm_backend.routers._params import JobIdParam
 from arm_backend.auth import require_jwt
 from arm_backend.db import get_session
 from arm_backend.path_sanitize import sanitize_path_component
-from arm_backend.auto_session import load_transcode_preset
-from arm_backend.session_routing import resolve_routed_session_id
 from arm_backend.path_template import (
-    TemplateValidationError,
+    EXTRAS_MEDIA_TYPES,
+    default_extras_templates,
     expand_template,
+    suffix_extras_templates,
     synthetic_context,
     tokens_for_media,
 )
-from arm_backend.routers._template_validation import validate_template_or_http
-from arm_backend.transcode_apply import ResolvedTask, compute_outputs
+from arm_backend.routers._template_validation import template_errors_as_422, validate_template_or_http
+from arm_backend.output_preview import session_outputs
+from arm_backend.transcode_apply import ResolvedTask
+from arm_backend.version_policy import effective_session
 from arm_common import Job, Session, Track, User
 from arm_common.enums import MediaType
+from arm_common.schemas.naming import TemplateScope
 from arm_common.schemas import (
     JobNamingPreviewResponse,
     NamingPreviewItem,
@@ -33,6 +36,9 @@ from arm_common.schemas import (
     NamingValidateResponse,
     NamingVariable,
     NamingVariablesResponse,
+    ExtrasPresetSet,
+    ExtrasPresetsResponse,
+    ExtrasPresetVariants,
 )
 
 router = APIRouter(tags=["naming"])
@@ -41,15 +47,35 @@ router = APIRouter(tags=["naming"])
 @router.get("/api/naming/variables", response_model=NamingVariablesResponse)
 async def naming_variables(
     media_type: MediaType | None = None,
+    scope: TemplateScope = "main",
     _: User = Depends(require_jwt),
 ) -> NamingVariablesResponse:
     types = [media_type] if media_type is not None else list(MediaType)
-    variables = {mt.value: [NamingVariable(**tok) for tok in tokens_for_media(mt)] for mt in types}
+    if scope == "extra":
+        # Only a movie or TV session has extras templates.
+        types = [mt for mt in types if mt in EXTRAS_MEDIA_TYPES]
+    variables = {mt.value: [NamingVariable(**tok) for tok in tokens_for_media(mt, scope)] for mt in types}
     return NamingVariablesResponse(variables=variables)
 
 
+@router.get("/api/naming/extras-presets", response_model=ExtrasPresetsResponse)
+async def naming_extras_presets(_: User = Depends(require_jwt)) -> ExtrasPresetsResponse:
+    """The session editor's "Folders" and "Suffix" presets for the extras templates."""
+
+    def variants(media_type: MediaType) -> ExtrasPresetVariants:
+        def preset_set(has_transcode_preset: bool) -> ExtrasPresetSet:
+            return ExtrasPresetSet(
+                folders=default_extras_templates(media_type, has_transcode_preset),
+                suffix=suffix_extras_templates(media_type, has_transcode_preset),
+            )
+
+        return ExtrasPresetVariants(transcode=preset_set(True), rip_only=preset_set(False))
+
+    return ExtrasPresetsResponse(movie=variants(MediaType.MOVIE), tv=variants(MediaType.TV))
+
+
 async def _preview_session(db: AsyncSession, job: Job, session_id: str | None) -> Session | None:
-    """The session to preview: the one asked for (404 if unknown), else the job's routed one (None if none)."""
+    """The session to preview: the one asked for (404 if unknown), else the job's effective one (None if none)."""
     if session_id is not None:
         # The Apply dialog previews the session the operator is about to pick,
         # which is not the job's effective one until it is applied.
@@ -57,15 +83,13 @@ async def _preview_session(db: AsyncSession, job: Job, session_id: str | None) -
         if sess is None:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"unknown session_id: {session_id}")
         return sess
-    # The ROUTED session (pending_session_id, else the compatibility-gated
-    # drive default, else a session_routes match) - via the shared
-    # session_routing helper so previews cannot drift from apply.
+    # The session that will process the job: one applied by hand and parked
+    # until the disc is identified, else the ROUTED one (pending_session_id,
+    # else the compatibility-gated drive default, else a session_routes
+    # match) - via the shared helper so previews cannot drift from apply.
     # auto_transcode_on_idle deliberately does not gate the preview: it only
     # gates unattended queueing at rip-complete.
-    effective: str | None = await resolve_routed_session_id(db, job)
-    if effective is None:
-        return None
-    return (await db.execute(select(Session).where(col(Session.id) == effective))).scalar_one_or_none()
+    return await effective_session(db, job)
 
 
 def _preview_items(resolved: list[ResolvedTask], tracks: list[Track]) -> list[NamingPreviewItem]:
@@ -100,31 +124,24 @@ async def job_naming_preview(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"unknown job_id: {job_id}")
 
     sess = await _preview_session(db, job, session_id)
-    if sess is None or not sess.output_path_template:
-        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="job has no output template")
+    if sess is None:
+        # Not routed yet is ordinary for a job awaiting review, not an error.
+        return JobNamingPreviewResponse(routed=False, job_output_dir="", job_output_name="", items=[])
+    if not sess.output_path_template:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=f"session {sess.id} has no output template")
 
-    # Resolve the session's transcode preset (may be None — compute_outputs then
-    # leaves {transcode_slug}/{ext} empty, which validate_template already
-    # forbids for non-iso templates that reference them). Same loader as the apply path.
-    transcode_preset = await load_transcode_preset(db, sess)
-
-    # Sorted by index to match the apply path (auto_session) — item order and
-    # job_output_dir (taken from items[0]) must be deterministic, and a bare
-    # SELECT has no ordering guarantee.
-    tracks = sorted(
-        (await db.execute(select(Track).where(col(Track.job_id) == job_id))).scalars().all(),
-        key=lambda t: t.index,
-    )
-
-    try:
-        resolved = compute_outputs(job, tracks, sess, transcode_preset)
-    except TemplateValidationError as exc:
-        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(exc)) from exc
+    # The apply path's pipeline (preset, track order, compute_outputs), so job_output_dir (taken from items[0])
+    # and the item order are deterministic and the preview cannot drift from apply.
+    tracks = list((await db.execute(select(Track).where(col(Track.job_id) == job_id))).scalars().all())
+    with template_errors_as_422():
+        resolved = await session_outputs(db, job, sess, tracks)
 
     items = _preview_items(resolved, tracks)
     job_output_dir = items[0].output_dir if items else ""
     job_output_name = sanitize_path_component(job.title or "")
     return JobNamingPreviewResponse(
+        routed=True,
+        session_name=sess.name,
         job_output_dir=job_output_dir,
         job_output_name=job_output_name,
         items=items,
@@ -138,7 +155,7 @@ async def naming_validate(
 ) -> NamingValidateResponse:
     # validate_template_or_http raises HTTPException(422, detail=<message>) on
     # an invalid template; returns the synthetic expansion on success.
-    validate_template_or_http(req.template, req.media_type, req.has_transcode_preset)
+    validate_template_or_http(req.template, req.media_type, req.has_transcode_preset, req.scope)
     return NamingValidateResponse(valid=True)
 
 
@@ -150,13 +167,11 @@ async def naming_preview(
     # Validate exactly like /naming/validate (token allowlist + preset gate) so a
     # preview can never accept a template that save-time would reject. Raises
     # HTTPException(422) on an illegal/empty/preset-gated token.
-    validate_template_or_http(req.template, req.media_type, req.has_transcode_preset)
+    validate_template_or_http(req.template, req.media_type, req.has_transcode_preset, req.scope)
     # Caller-supplied variables override the synthetic stand-ins; omitted tokens
     # fall back to the demo values so a zero-variable preview still renders.
-    ctx = {**synthetic_context(req.media_type), **req.variables}
-    try:
+    ctx = {**synthetic_context(req.media_type, req.scope), **req.variables}
+    # e.g. caller-supplied empty values leave nothing once optional tokens are dropped.
+    with template_errors_as_422():
         rendered = expand_template(req.template, ctx)
-    except TemplateValidationError as exc:
-        # e.g. caller-supplied empty values leave nothing once optional tokens are dropped.
-        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(exc)) from exc
     return NamingPreviewResponse(rendered=rendered)

@@ -28,8 +28,9 @@ def test_ripper_tunable_passthroughs_default_empty() -> None:
         "ARM_RIPPER_MIN_LENGTH_SECONDS",
         "ARM_RIPPER_MAKEMKV_KEYCHECK_INTERVAL_SECONDS",
         "ARM_RIPPER_NOT_READY_REARM_POLLS",
+        "ARM_RIPPER_PROBE_TIMEOUT_SECONDS",
+        "ARM_RIPPER_HASH_TITLES",
         "ARM_RIPPER_OPTICAL_SR_MAX",
         "ARM_RIPPER_OPTICAL_SG_MAX",
-        "ARM_RIPPER_HASH_TITLES",
     ):
         assert getattr(s, key) == ""

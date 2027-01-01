@@ -41,7 +41,7 @@ from arm_backend.routers import (
     transcode_presets as transcode_presets_router,
     transcodes as transcodes_router,
 )
-from arm_common import Config, RetentionPolicy, User
+from arm_common import Config, User
 from arm_common.models.user import GUEST_ROLE
 
 from tests._fakes import FakeSession
@@ -85,13 +85,9 @@ def _app() -> tuple[FastAPI, FakeSession]:
     db.rows["config"] = [
         Config(
             id=CONFIG_SINGLETON_ID,
-            tmdb_api_key=None,
-            omdb_api_key=None,
-            musicbrainz_user_agent=None,
             auto_transcode_on_idle=False,
             auto_rip_on_insert=True,
             block_on_miss=True,
-            default_retention_policy=RetentionPolicy.PRUNE_AFTER_SESSION,
             notification_apprise_urls=[],
             notifications_enabled=False,
         )
@@ -99,7 +95,6 @@ def _app() -> tuple[FastAPI, FakeSession]:
     app = FastAPI()
     app.state.signing_key = _KEY
     app.state.ws_hub = None
-    app.state.dispatcher = None
     app.state.notifier = None
     app.state.handbrake_schema_store = SchemaStore()
     for m in _ALL_ROUTERS:
@@ -128,6 +123,7 @@ _GATED_ROUTES: list[tuple[str, str, dict[str, object]]] = [
     ("PATCH", "/api/jobs/job_01JZXR7K3M5Q8N4VWA00000001", {}),
     ("POST", "/api/jobs/job_01JZXR7K3M5Q8N4VWA00000001/resolve", {}),
     ("POST", "/api/jobs/job_01JZXR7K3M5Q8N4VWA00000001/transcode", {}),
+    ("POST", "/api/jobs/job_01JZXR7K3M5Q8N4VWA00000001/cancel-transcodes", {}),
     # jobs — timed-review-gate routes
     ("POST", "/api/jobs/job_01JZXR7K3M5Q8N4VWA00000001/rip-start-review", {}),
     ("POST", "/api/jobs/job_01JZXR7K3M5Q8N4VWA00000001/review-pause", {}),
@@ -152,6 +148,7 @@ _GATED_ROUTES: list[tuple[str, str, dict[str, object]]] = [
     ("POST", "/api/config/keys/tmdb/check", {}),
     # transcodes
     ("POST", "/api/transcodes/tct_x/retry", {}),
+    ("POST", "/api/transcodes/tct_x/stop", {}),
     ("DELETE", "/api/transcodes/tct_x", {}),
     # notifications
     ("POST", "/api/notifications/channels", {}),

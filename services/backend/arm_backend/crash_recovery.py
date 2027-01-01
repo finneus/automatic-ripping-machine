@@ -2,10 +2,14 @@
 
 `reset_job_for_recovery` resets a single RIPPING job's unsettled tracks
 back to `queued` (incrementing `attempts`) and stamps `resumed_from_crash`
-on the job. A `done` track whose file is still on disk at its recorded size
-stays `done`: the resumed rip skips it instead of ripping it again.
+on the job. On a DVD / Blu-ray title rip, a `done` track whose file is still
+on disk at its recorded size stays `done`: the resumed rip skips it instead of
+ripping it again. The CD, data and backup rips read the whole disc again, so
+their `done` tracks are queued like the rest.
 Idempotent: a track already at `queued` is left alone, so re-running the
-helper neither inflates `attempts` nor double-stamps.
+helper neither inflates `attempts` nor double-stamps. A track that was
+`done` and is ripped again loses its stage row: its staged copy is of the
+rip being redone. The caller removes the returned files after its commit.
 
 `sweep_in_flight_jobs` finds every job with `status='ripping'` and feeds
 each through `reset_job_for_recovery`. Used both at backend startup
@@ -29,13 +33,18 @@ import logging
 import os
 from collections.abc import Callable, Mapping
 from datetime import datetime
+from pathlib import Path
+from typing import NamedTuple
 
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import col, select
 
+from arm_backend.staging import drop_stages, unlink_staged_copies
 from arm_backend.utils import as_utc
 from arm_common import Job, JobStatus, TrackStatus
+from arm_common.enums import UNRIPPED_TRACK_STATUSES
 from arm_common.models import Track
+from arm_common.rip_route import keeps_settled_titles
 
 logger = logging.getLogger("arm_backend.crash_recovery")
 
@@ -55,25 +64,37 @@ def _finished_file_intact(track: Track) -> bool:
         return False
 
 
-async def reset_job_for_recovery(db: AsyncSession, job: Job) -> int:
-    """Reset one job for crash recovery. Caller commits.
+class RecoveryReset(NamedTuple):
+    """What `reset_job_for_recovery` did: tracks re-queued, and staged copies to remove after the commit."""
+
+    touched: int
+    released: list[Path]
+
+
+async def reset_job_for_recovery(db: AsyncSession, job: Job) -> RecoveryReset:
+    """Reset one job for crash recovery. Caller commits, then passes `released`
+    to `unlink_staged_copies`.
 
     - Set `job.resumed_from_crash = True` (no-op if already true).
-    - For every track on the job that is not QUEUED, and is not a DONE
-      track whose file is intact, set status to QUEUED and increment
-      `attempts`. Tracks already QUEUED are left alone (idempotent re-runs
-      do not inflate counters).
-
-    Returns the number of tracks touched.
+    - For every track on the job that is not QUEUED, SKIPPED or CANCELLED (never to be read, so nothing to redo),
+      set status to QUEUED and increment `attempts`. Tracks already QUEUED are left alone (idempotent re-runs do not inflate
+      counters). A DONE track whose file is intact is kept DONE when the job's rip skips finished titles
+      (`keeps_settled_titles`); on a rip that reads the whole disc again it is queued, since the ripper would
+      rewrite its file and report it again.
+    - Drop the stage rows of the DONE tracks set back to QUEUED.
     """
     job.resumed_from_crash = True
     all_tracks = (await db.execute(select(Track).where(col(Track.job_id) == job.id))).scalars().all()
+    keeps = keeps_settled_titles(job.disc_type, [t.kind for t in all_tracks])
     touched = 0
+    redone: list[str] = []
     for track in all_tracks:
-        if track.status == TrackStatus.QUEUED:
+        if track.status == TrackStatus.QUEUED or track.status in UNRIPPED_TRACK_STATUSES:
             continue
-        if track.status == TrackStatus.DONE and await asyncio.to_thread(_finished_file_intact, track):
+        if keeps and track.status == TrackStatus.DONE and await asyncio.to_thread(_finished_file_intact, track):
             continue
+        if track.status == TrackStatus.DONE:
+            redone.append(track.id)
         track.status = TrackStatus.QUEUED
         track.attempts = (track.attempts or 0) + 1
         touched += 1
@@ -83,7 +104,7 @@ async def reset_job_for_recovery(db: AsyncSession, job: Job) -> int:
             job.id,
             touched,
         )
-    return touched
+    return RecoveryReset(touched, await drop_stages(db, redone))
 
 
 def ripper_predates_rip(container_started_at: datetime | None, rip_started_at: datetime | None) -> bool:
@@ -122,8 +143,10 @@ async def _sweep(db: AsyncSession, adopted: Mapping[str, datetime | None]) -> in
     jobs = [job for job in ripping if should_recover(job, adopted)]
     if not jobs:
         return 0
+    released: list[Path] = []
     for job in jobs:
-        await reset_job_for_recovery(db, job)
+        released += (await reset_job_for_recovery(db, job)).released
     await db.commit()
+    unlink_staged_copies(released)
     logger.info("crash recovery sweep: reset %d in-flight job(s)", len(jobs))
     return len(jobs)

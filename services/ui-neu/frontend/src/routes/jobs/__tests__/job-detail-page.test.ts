@@ -2,9 +2,9 @@
 // `<title>` text `{detail?.job.title || 'Job Detail'}` compiles to
 // `(...) ?? ''`, and the expression is always a string.
 import { describe, it, expect, vi, afterEach, beforeEach } from 'vitest';
-import { renderComponent, screen, cleanup, waitFor, fireEvent } from '$lib/testing/render';
+import { renderComponent, screen, cleanup, waitFor, fireEvent, within } from '$lib/testing/render';
 import JobDetailPage from '../[id]/+page.svelte';
-import { createJob, createTrack } from '$lib/__fixtures__/job';
+import { createDecision, createJob, createTrack } from '$lib/__fixtures__/job';
 import type { JobView, JobDetailView, SessionView, ApplySessionResponse } from '$lib/types/api.gen';
 
 vi.mock('$app/stores', async () => {
@@ -46,17 +46,22 @@ const { buildDetail } = vi.hoisted(() => {
 					status: 'done'
 				})
 			],
-			fingerprints: []
+			fingerprints: [],
+			titles_read: { state: 'ready' },
+			decision: createDecision()
 		})
 	};
 });
 
 vi.mock('$lib/api/jobs', () => ({
 	fetchJob: vi.fn(() => Promise.resolve(buildDetail())),
-	fetchNamingPreview: vi.fn(() => Promise.resolve({ job_output_dir: '', job_output_name: '', items: [] })),
+	fetchNamingPreview: vi.fn(() =>
+		Promise.resolve({ routed: true, job_output_dir: '', job_output_name: '', items: [] })
+	),
 	updateTrack: vi.fn(() => Promise.resolve()),
 	resolveJob: vi.fn(() => Promise.resolve({ job: {}, fan_out: [] })),
-	applySession: vi.fn(() => Promise.resolve({ session_application: {}, tasks: [], collisions: [], idempotent: false }))
+	applySession: vi.fn(() => Promise.resolve({ session_application: {}, tasks: [], collisions: [], idempotent: false })),
+	retryTrackStage: vi.fn(() => Promise.resolve())
 }));
 
 vi.mock('$lib/api/sessions', () => ({
@@ -109,9 +114,9 @@ describe('Job Detail Page', () => {
 
 		it('renders tracks table', async () => {
 			renderComponent(JobDetailPage);
-			// The table has Kind + Filename columns; assert on the Kind header.
+			// The table has Category + Filename columns; assert on the Category header.
 			await waitFor(() => {
-				expect(screen.getByRole('columnheader', { name: 'Kind' })).toBeInTheDocument();
+				expect(screen.getAllByRole('columnheader', { name: 'Category' }).length).toBeGreaterThan(0);
 			});
 		});
 
@@ -120,14 +125,14 @@ describe('Job Detail Page', () => {
 			expect(container).toBeInTheDocument();
 		});
 
-		it('shows the poster/metadata-search tab for video discs', async () => {
+		it('shows the Title tab for video discs', async () => {
 			renderComponent(JobDetailPage);
 			await waitFor(() => {
-				expect(screen.getByRole('button', { name: /Poster & metadata search/ })).toBeInTheDocument();
+				expect(screen.getByRole('tab', { name: 'Title' })).toBeInTheDocument();
 			});
 		});
 
-		it('hides the poster/metadata-search tab for non-video discs', async () => {
+		it('hides the Title tab for data discs', async () => {
 			const { fetchJob } = await import('$lib/api/jobs');
 			const detail = buildDetail({ id: 'job_2', title: 'Data Disc', disc_type: 'data' });
 			detail.tracks = [];
@@ -137,7 +142,7 @@ describe('Job Detail Page', () => {
 			await waitFor(() => {
 				expect(screen.getByRole('heading', { name: 'Data Disc' })).toBeInTheDocument();
 			});
-			expect(screen.queryByRole('button', { name: /Poster & metadata search/ })).not.toBeInTheDocument();
+			expect(screen.queryByRole('tab', { name: 'Title' })).not.toBeInTheDocument();
 		});
 
 		it('a held review disc with an identity edits it in place: no dialog button, the title is a field', async () => {
@@ -149,21 +154,25 @@ describe('Job Detail Page', () => {
 			expect(screen.getByRole('button', { name: 'Edit Year' })).toBeInTheDocument();
 		});
 
-		it('keeps Identify disc for a disc still waiting for an identity', async () => {
+		it('identifies a disc still waiting for an identity in place, with no dialog button', async () => {
 			const { fetchJob } = await import('$lib/api/jobs');
 			vi.mocked(fetchJob).mockResolvedValueOnce(buildDetail({ status: 'awaiting_user_id' }));
 			renderComponent(JobDetailPage);
-			await waitFor(() => expect(screen.getByTestId('identify-open')).toHaveTextContent('Identify disc'));
+			await waitFor(() => expect(screen.getByRole('button', { name: 'Edit Title' })).toBeInTheDocument());
+			expect(screen.queryByTestId('identify-open')).not.toBeInTheDocument();
 		});
 
-		it('shows Apply session for a ripped disc awaiting identification', async () => {
+		it('offers a session change for a ripped disc awaiting identification', async () => {
 			const { fetchJob } = await import('$lib/api/jobs');
 			vi.mocked(fetchJob).mockResolvedValueOnce(buildDetail({ status: 'ripped_awaiting_identify' }));
 			renderComponent(JobDetailPage);
-			await waitFor(() => expect(screen.getByTestId('apply-open')).toBeInTheDocument());
+			expect(
+				within(await screen.findByTestId('session-row')).getByRole('button', { name: 'Change' })
+			).toBeInTheDocument();
+			expect(screen.queryByTestId('apply-open')).not.toBeInTheDocument();
 		});
 
-		it('shows Apply session for a resolvable status, and Identify only while the identity is missing', async () => {
+		it('shows Apply session for a resolvable status, and no Identify button', async () => {
 			renderComponent(JobDetailPage);
 			await waitFor(() => expect(screen.getByTestId('apply-open')).toBeInTheDocument());
 			expect(screen.queryByTestId('identify-open')).not.toBeInTheDocument();
@@ -192,7 +201,7 @@ describe('Job Detail Page', () => {
 			auth.__setRole('admin');
 		});
 
-		it('hides Identify, Apply session, and Delete for guests', async () => {
+		it('hides Apply session and Delete for guests', async () => {
 			const auth = (await import('$lib/stores/auth')) as unknown as {
 				__setRole: (r: string | null) => void;
 			};
@@ -203,17 +212,18 @@ describe('Job Detail Page', () => {
 			});
 			expect(screen.queryByTestId('identify-open')).not.toBeInTheDocument();
 			expect(screen.queryByTestId('apply-open')).not.toBeInTheDocument();
+			expect(screen.queryByRole('button', { name: 'Change' })).not.toBeInTheDocument();
 			expect(screen.queryByText('Delete')).not.toBeInTheDocument();
 		});
 
-		it('shows Identify (on a disc awaiting identity), Apply session, and Delete for admins', async () => {
+		it('shows the session Change and Delete for admins', async () => {
 			const { fetchJob } = await import('$lib/api/jobs');
 			vi.mocked(fetchJob).mockResolvedValueOnce(buildDetail({ status: 'ripped_awaiting_identify' }));
 			renderComponent(JobDetailPage);
-			await waitFor(() => {
-				expect(screen.getByTestId('identify-open')).toBeInTheDocument();
-			});
-			expect(screen.getByTestId('apply-open')).toBeInTheDocument();
+			expect(
+				within(await screen.findByTestId('session-row')).getByRole('button', { name: 'Change' })
+			).toBeInTheDocument();
+			expect(screen.queryByTestId('identify-open')).not.toBeInTheDocument();
 			expect(screen.getByText('Delete')).toBeInTheDocument();
 		});
 	});
@@ -227,7 +237,15 @@ describe('Job Detail Page', () => {
 			rip_preset_id: 'rpr_1',
 			transcode_preset_id: null,
 			output_path_template: '{title}/{title}.mkv',
+			extras_templates: null,
+			tick_one_version: true,
 			overrides_json: null,
+			music_tag_fields: [],
+			music_cover_size: '500',
+			music_cover_max_size: '2mb',
+			music_genre_limit: '5',
+			music_genre_min_usage: 90,
+			remove_raw_on_complete: true,
 			created_by_user_id: null,
 			created_at: null,
 			updated_at: null
@@ -239,8 +257,7 @@ describe('Job Detail Page', () => {
 			vi.mocked(fetchSessions).mockResolvedValue([session]);
 			vi.mocked(applySession).mockResolvedValueOnce(resp);
 			renderComponent(JobDetailPage);
-			await waitFor(() => expect(screen.getByTestId('apply-open')).toBeInTheDocument());
-			await fireEvent.click(screen.getByTestId('apply-open'));
+			await fireEvent.click(within(await screen.findByTestId('session-row')).getByRole('button', { name: 'Change' }));
 			const select = await screen.findByTestId('apply-session-select');
 			await waitFor(() => expect(select.querySelector('option[value="ses_1"]')).not.toBeNull());
 			await fireEvent.change(select, { target: { value: 'ses_1' } });
@@ -360,6 +377,47 @@ describe('Job Detail Page', () => {
 			const afterEvent = vi.mocked(fetchJob).mock.calls.length;
 			await vi.advanceTimersByTimeAsync(10000);
 			expect(vi.mocked(fetchJob).mock.calls.length).toBeGreaterThanOrEqual(afterEvent + 2);
+		});
+	});
+
+	describe('track category', () => {
+		it('reloads the job once a category is saved', async () => {
+			const { fetchJob, updateTrack } = await import('$lib/api/jobs');
+			// The select is offered at review; after the start the category is text.
+			vi.mocked(fetchJob).mockResolvedValue(buildDetail({ status: 'awaiting_review' }));
+			renderComponent(JobDetailPage);
+			const select = await screen.findByRole('combobox', { name: 'Category for track 1' });
+			const loads = vi.mocked(fetchJob).mock.calls.length;
+
+			await fireEvent.change(select, { target: { value: 'trailer' } });
+
+			await waitFor(() => expect(vi.mocked(updateTrack)).toHaveBeenCalledWith('job_1', 'trk_1', { role: 'trailer' }));
+			await waitFor(() => expect(vi.mocked(fetchJob).mock.calls.length).toBe(loads + 1));
+		});
+	});
+
+	describe('staging', () => {
+		it('reloads the job once a failed stage is retried', async () => {
+			const { fetchJob, retryTrackStage } = await import('$lib/api/jobs');
+			const detail = buildDetail();
+			detail.tracks[0].stage = {
+				status: 'failed',
+				bytes_durable: 0,
+				source_size: 200,
+				linked: null,
+				attempts: 3,
+				last_error: 'source file is gone',
+				staged_at: null
+			};
+			vi.mocked(fetchJob).mockResolvedValueOnce(detail);
+			renderComponent(JobDetailPage);
+			const row = await screen.findByTestId('track-stage-row');
+			const loads = vi.mocked(fetchJob).mock.calls.length;
+
+			await fireEvent.click(within(row).getByRole('button', { name: 'Retry' }));
+
+			expect(vi.mocked(retryTrackStage)).toHaveBeenCalledWith('job_1', 'trk_1');
+			await waitFor(() => expect(vi.mocked(fetchJob).mock.calls.length).toBe(loads + 1));
 		});
 	});
 });

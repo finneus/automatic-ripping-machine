@@ -14,13 +14,9 @@
 		job: JobView;
 		/** The type pill's label and colours. */
 		typeConfig: VideoTypeConfig;
-		/** Whether the job is in progress, which gates the Progress cell. */
-		active: boolean;
-		/** The ripper's current stage in words, if it reported one. */
-		stageWords: string | null;
 	}
 
-	let { job, typeConfig, active, stageWords }: Props = $props();
+	let { job, typeConfig }: Props = $props();
 
 	// No tracks, or a total of 0, hides the count.
 	let tracksLabel = $derived(
@@ -34,7 +30,7 @@
 	<!-- Poster (larger) -->
 	<PosterImage
 		url={jobPoster(job)}
-		alt={job.title ?? 'Poster'}
+		alt=""
 		class="job-active-row-poster-lg {job.disc_type === 'cd' ? 'job-active-row-poster-lg-square' : ''}"
 	/>
 
@@ -66,7 +62,9 @@
 					<td class="job-active-row-detail-value">
 						{#if job.disc_type}
 							<span class="inline-flex items-center gap-1"
-								><DiscTypeIcon disctype={job.disc_type} size="h-3.5 w-3.5" />{discTypeLabel(job.disc_type)}</span
+								><DiscTypeIcon disctype={job.disc_type} size="h-3.5 w-3.5" decorative />{discTypeLabel(
+									job.disc_type
+								)}</span
 							>
 						{:else}
 							-
@@ -80,16 +78,6 @@
 					<td class="job-active-row-detail-value">
 						{#if tracksLabel}
 							{tracksLabel}
-						{:else}
-							-
-						{/if}
-					</td>
-				</tr>
-				<tr>
-					<td class="job-active-row-detail-label">Progress</td>
-					<td class="job-active-row-detail-value" colspan="3">
-						{#if active && stageWords}
-							{stageWords}
 						{:else}
 							-
 						{/if}

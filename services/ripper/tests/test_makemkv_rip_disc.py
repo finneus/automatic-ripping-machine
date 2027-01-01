@@ -11,7 +11,7 @@ attribute per-title outcomes. Confirms:
   - MSG:5003 captures per-title failure reason; the matching file is
     absent from the output dir, so the title comes back FAILED with
     that reason rather than "produced no .mkv".
-  - Successful titles produce title_tNN.mkv, get sha256+size
+  - Successful titles produce title_tNN.mkv, get size
     populated, and come back ok=True.
   - Tracks not announced in the stream but present on disk are still
     attributed (PRGT-miss safety net).
@@ -20,7 +20,6 @@ attribute per-title outcomes. Confirms:
 from __future__ import annotations
 
 import asyncio
-import hashlib
 import logging
 from pathlib import Path
 from typing import Any
@@ -96,8 +95,8 @@ def _write_title_file(output_dir: Path, idx: int, content: bytes = b"x" * 64) ->
 async def test_rip_disc_attributes_files_to_eligible_source_indexes(monkeypatch, tmp_path):
     """In `mkv all` mode MakeMKV writes `<volume_label>_tNN.mkv` files
     where NN is the *output position*, not the source title index.
-    rip_disc pairs the output files (sorted by `_tNN`) positionally
-    with the eligible-source-index list the dispatcher provides — so
+    rip_disc credits the file numbered NN to entry NN of the
+    eligible-source-index list the dispatcher provides — so
     a disc where source titles 0 and 2 are eligible (1 below minlength)
     sees `_t00.mkv` ↦ source 0, `_t01.mkv` ↦ source 2."""
     _stub_subprocess(
@@ -127,9 +126,8 @@ async def test_rip_disc_attributes_files_to_eligible_source_indexes(monkeypatch,
     assert set(result.titles.keys()) == {0, 2}
     assert result.titles[0].ok is True
     assert result.titles[0].size_bytes == len(content_main)
-    assert result.titles[0].sha256 == hashlib.sha256(content_main).hexdigest()
     assert result.titles[0].output_path == tmp_path / "Movie Title_t00.mkv"
-    # Source title 2 mapped positionally to the second output file.
+    # Source title 2 is the second eligible title, so it gets `_t01`.
     assert result.titles[2].ok is True
     assert result.titles[2].output_path == tmp_path / "Movie Title_t01.mkv"
 
@@ -164,10 +162,9 @@ async def test_rip_disc_eligible_without_file_marked_failed(monkeypatch, tmp_pat
 
 @pytest.mark.asyncio
 async def test_rip_disc_failed_title_carries_msg5003_reason(monkeypatch, tmp_path):
-    """If MSG:5003 captures a per-title failure reason — rare in `mkv
-    all` mode but possible — the corresponding source index in the
-    result dict carries that reason. The dispatcher surfaces it
-    upstream as the track's `last_error`."""
+    """A MSG:5003 failure reason lands on the source index at its output
+    number ("title 1" is the second eligible title, source 3 here). The
+    dispatcher surfaces it upstream as the track's `last_error`."""
     _stub_subprocess(
         monkeypatch,
         [
@@ -182,15 +179,14 @@ async def test_rip_disc_failed_title_carries_msg5003_reason(monkeypatch, tmp_pat
         device_path="/dev/sr0",
         output_dir=tmp_path,
         minlength_seconds=600,
-        eligible_source_indexes=[0],
+        eligible_source_indexes=[0, 3],
     )
 
     assert result.overall_error is None
+    assert set(result.titles) == {0, 3}
     assert result.titles[0].ok is True
-    # Source title 1 wasn't in the eligible list, so attribution
-    # surfaces it via the MSG:5003 reason captured during the rip.
-    assert result.titles[1].ok is False
-    assert "Failed to save title 1" in (result.titles[1].error or "")
+    assert result.titles[3].ok is False
+    assert result.titles[3].error == "Failed to save title 1 to file title_t01.mkv"
 
 
 @pytest.mark.asyncio
@@ -290,6 +286,29 @@ async def test_rip_disc_falls_back_to_disc_progress_when_no_per_title_prgt(monke
     assert result.overall_error is None
     # Disc-level callback got the `total/max` channel (not `current/max`).
     assert disc_progress == [0.05, 0.25, 0.95]
+
+
+@pytest.mark.asyncio
+async def test_rip_disc_reports_each_prgv_title_fraction_before_its_disc_fraction(monkeypatch, tmp_path):
+    """`on_title_progress` gets PRGV's `current/max` and `on_disc_progress` its `total/max`, title first."""
+    _stub_subprocess(monkeypatch, ['PRGT:5024,0,"Saving all titles to MKV files"', "PRGV:2500,5000,10000"])
+    (tmp_path / "Disc_t00.mkv").write_bytes(b"x" * 64)
+    seen: list[tuple[str, float]] = []
+
+    def on_title_progress(_title_idx: int | None, frac: float) -> None:
+        seen.append(("title", frac))
+
+    async def on_disc_progress(frac: float) -> None:
+        seen.append(("disc", frac))
+
+    await rip_disc(
+        device_path="/dev/sr0",
+        output_dir=tmp_path,
+        eligible_source_indexes=[0],
+        on_title_progress=on_title_progress,
+        on_disc_progress=on_disc_progress,
+    )
+    assert seen == [("title", 0.25), ("disc", 0.5)]
 
 
 @pytest.mark.asyncio
@@ -656,81 +675,6 @@ async def test_rip_disc_passes_minlength_to_makemkvcon(monkeypatch, tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_rip_disc_single_title_names_it_and_leaves_minlength_to_makemkv(monkeypatch, tmp_path):
-    """A single-title rip names the scan's title id instead of `all` and
-    passes no `--minlength`, so MakeMKV numbers the titles exactly as the
-    scan's `info` (which passes none either) did. Its one file is the title's."""
-    captured: dict[str, Any] = {}
-    fake = _FakeProc([b'MSG:5036,0,2,"done","%1 %2","1","titles"\n'])
-
-    async def fake_create_subprocess_exec(*args: Any, **_kwargs: Any) -> _FakeProc:
-        captured["argv"] = list(args)
-        _write_title_file(tmp_path, 3, b"main feature")
-        return fake
-
-    monkeypatch.setattr(makemkv_rip.asyncio, "create_subprocess_exec", fake_create_subprocess_exec)
-
-    result = await rip_disc(
-        device_path="/dev/sr0",
-        output_dir=tmp_path,
-        minlength_seconds=900,
-        eligible_source_indexes=[3],
-        title=3,
-    )
-
-    argv = captured["argv"]
-    assert "all" not in argv
-    assert not [a for a in argv if a.startswith("--minlength")]
-    assert argv[-2:] == ["3", str(tmp_path)]
-    assert result.overall_error is None
-    assert list(result.titles) == [3]
-    assert result.titles[3].output_path == tmp_path / "title_t03.mkv"
-    assert result.titles[3].sha256 == hashlib.sha256(b"main feature").hexdigest()
-
-
-async def test_rip_disc_single_title_numbers_its_titles_under_the_scans_minimum(monkeypatch, tmp_path):
-    """The scan listed titles at 1100 s; ripping title 1 under MakeMKV's own 120 s counted the disc's short titles
-    too, and title 1 was the main menu, not the film. The rip passes the scan's minimum, not its own."""
-    captured: dict[str, Any] = {}
-    fake = _FakeProc([b'MSG:5036,0,2,"done","%1 %2","1","titles"\n'])
-
-    async def fake_create_subprocess_exec(*args: Any, **_kwargs: Any) -> _FakeProc:
-        captured["argv"] = list(args)
-        _write_title_file(tmp_path, 1, b"film")
-        return fake
-
-    monkeypatch.setattr(makemkv_rip.asyncio, "create_subprocess_exec", fake_create_subprocess_exec)
-
-    await rip_disc(
-        device_path="/dev/sr0",
-        output_dir=tmp_path,
-        minlength_seconds=1500,
-        eligible_source_indexes=[1],
-        title=1,
-        title_numbering_minlength_seconds=1100,
-    )
-
-    argv = captured["argv"]
-    assert [a for a in argv if a.startswith("--minlength")] == ["--minlength=1100"]
-    assert argv.index("--minlength=1100") < argv.index("dev:/dev/sr0")
-    assert argv[-2:] == ["1", str(tmp_path)]
-
-
-def test_mkv_all_ignores_the_numbering_minimum(tmp_path):
-    assert "--minlength=900" in makemkv_rip._mkv_command("/dev/sr0", tmp_path, 900, None, 1100)
-    assert "--minlength=1100" not in makemkv_rip._mkv_command("/dev/sr0", tmp_path, 900, None, 1100)
-
-
-@pytest.mark.parametrize(
-    ("title_index", "expected"),
-    [(None, "all minlength=900s"), (3, "title 3")],
-    ids=["all", "one-title"],
-)
-def test_rip_scope_says_what_the_rip_reads(title_index, expected):
-    assert makemkv_rip._rip_scope(900, title_index) == expected
-
-
-@pytest.mark.asyncio
 async def test_msg_5021_surfaces_distinct_error_and_kills_proc(monkeypatch, tmp_path):
     """When MakeMKV emits MSG:5021 (binary kill-switch), rip_disc kills
     the subprocess from inside the streamer and returns a distinct
@@ -805,6 +749,39 @@ async def test_rip_disc_stop_kills_makemkvcon_and_reports_the_lost_drive(monkeyp
     assert proc.killed
     assert result.overall_error == makemkv_process.STOPPED_ERROR
     assert result.titles == {}
+
+
+class _BlockingStream(_FakeStream):
+    """stdout of a makemkvcon still running: its lines, then nothing until the process is killed."""
+
+    async def readline(self) -> bytes:
+        if self._lines:
+            return self._lines.pop(0)
+        await asyncio.Event().wait()
+        raise AssertionError("unreachable")
+
+
+async def test_rip_disc_stop_still_counts_the_repeated_errors(monkeypatch, tmp_path, caplog):
+    """A stop kills makemkvcon before its stdout ends: the repeated errors it printed are still counted."""
+    caplog.set_level(logging.WARNING, logger="arm_ripper.rip.makemkv")
+    proc = _HangingProc()
+    proc.stdout = _BlockingStream([f'MSG:2003,0,1,"read error {n}","fmt","x"\n'.encode() for n in range(4)])
+
+    async def fake_create_subprocess_exec(*_args: Any, **_kwargs: Any) -> _FakeProc:
+        return proc
+
+    monkeypatch.setattr(makemkv_rip.asyncio, "create_subprocess_exec", fake_create_subprocess_exec)
+    stop = asyncio.Event()
+    rip = asyncio.create_task(
+        rip_disc(device_path="/dev/sr0", output_dir=tmp_path, eligible_source_indexes=[0], stop=stop)
+    )
+    await asyncio.sleep(0.01)
+    stop.set()
+    result = await asyncio.wait_for(rip, timeout=2.0)
+
+    assert result.overall_error == makemkv_process.STOPPED_ERROR
+    warnings = [r.getMessage() for r in caplog.records if r.name == "arm_ripper.rip.makemkv"]
+    assert warnings == ["makemkvcon error: read error 0", "makemkvcon: 3 more MSG 2003 errors after the first"]
 
 
 async def test_rip_disc_with_an_unset_stop_runs_to_completion(monkeypatch, tmp_path):
@@ -1012,8 +989,8 @@ def _as_process(proc: _FakeProc) -> Any:
     return proc
 
 
-async def test_wait_for_exit_without_stop_returns_false_when_the_proc_exits():
-    assert await makemkv_process._wait_for_exit(_as_process(_FakeProc([])), None) is False
+async def test_wait_for_exit_without_stop_reports_the_exit_when_the_proc_exits():
+    assert await makemkv_process._wait_for_exit(_as_process(_FakeProc([])), None) is makemkv_process._Ending.EXITED
 
 
 async def test_wait_for_exit_without_stop_times_out_when_the_proc_never_exits(monkeypatch):
@@ -1022,14 +999,17 @@ async def test_wait_for_exit_without_stop_times_out_when_the_proc_never_exits(mo
         await makemkv_process._wait_for_exit(_as_process(_HangingProc()), None)
 
 
-async def test_wait_for_exit_with_stop_returns_false_when_the_proc_exits_first():
-    assert await makemkv_process._wait_for_exit(_as_process(_FakeProc([])), asyncio.Event()) is False
+async def test_wait_for_exit_with_stop_reports_the_exit_when_the_proc_exits_first():
+    assert (
+        await makemkv_process._wait_for_exit(_as_process(_FakeProc([])), asyncio.Event())
+        is makemkv_process._Ending.EXITED
+    )
 
 
-async def test_wait_for_exit_returns_true_when_stop_is_set_first():
+async def test_wait_for_exit_reports_stop_when_stop_is_set_first():
     stop = asyncio.Event()
     stop.set()
-    assert await makemkv_process._wait_for_exit(_as_process(_HangingProc()), stop) is True
+    assert await makemkv_process._wait_for_exit(_as_process(_HangingProc()), stop) is makemkv_process._Ending.STOPPED
 
 
 async def test_wait_for_exit_with_stop_times_out_when_neither_happens(monkeypatch):
@@ -1109,12 +1089,12 @@ async def test_exit_error_nonzero_without_stderr_reports_the_exit_code(stderr):
 
 
 def test_mkv_all_command_for_a_device(tmp_path):
-    assert makemkv_rip._mkv_command("/dev/sr0", tmp_path, 120, None) == [
+    assert makemkv_rip._mkv_all_command("/dev/sr0", tmp_path, 120) == [
         "makemkvcon",
         "mkv",
         "--robot",
-        "--noscan",
         "--progress=-stdout",
+        "--noscan",
         "--minlength=120",
         "dev:/dev/sr0",
         "all",
@@ -1125,12 +1105,12 @@ def test_mkv_all_command_for_a_device(tmp_path):
 def test_mkv_all_command_for_an_iso_file(tmp_path):
     iso = tmp_path / "movie.iso"
     iso.write_bytes(b"")
-    assert makemkv_rip._mkv_command(str(iso), tmp_path, 300, None) == [
+    assert makemkv_rip._mkv_all_command(str(iso), tmp_path, 300) == [
         "makemkvcon",
         "mkv",
         "--robot",
-        "--noscan",
         "--progress=-stdout",
+        "--noscan",
         "--minlength=300",
         f"iso:{iso}",
         "all",
@@ -1139,20 +1119,83 @@ def test_mkv_all_command_for_an_iso_file(tmp_path):
 
 
 def test_mkv_all_command_has_all_exactly_once_right_before_the_output_dir(tmp_path):
-    cmd = makemkv_rip._mkv_command("/dev/sr0", tmp_path, 120, None)
+    cmd = makemkv_rip._mkv_all_command("/dev/sr0", tmp_path, 120)
     assert cmd.count("all") == 1
     assert cmd[-2:] == ["all", str(tmp_path)]
 
 
-def test_mkv_command_for_one_title_names_it_in_place_of_all(tmp_path):
-    cmd = makemkv_rip._mkv_command("/dev/sr0", tmp_path, 120, 7)
-    assert "all" not in cmd
-    assert cmd[-2:] == ["7", str(tmp_path)]
+def test_mkv_title_command_names_the_title_with_the_scans_minlength(tmp_path):
+    """MakeMKV numbers titles after its minimum-length filter, so the per-title command passes the minimum the scan's
+    `info` listed titles with, or the id would name another title."""
+    assert makemkv_rip._mkv_title_command("/dev/sr0", tmp_path, 2, 45) == [
+        "makemkvcon",
+        "mkv",
+        "--robot",
+        "--progress=-stdout",
+        "--noscan",
+        "--minlength=45",
+        "dev:/dev/sr0",
+        "2",
+        str(tmp_path),
+    ]
 
 
-def test_mkv_command_for_one_title_touches_only_its_own_drive(tmp_path):
-    """The single-title rip passes `--noscan` like `mkv all`: probing a drive another ripper reads can stall it."""
-    assert makemkv_rip._mkv_command("/dev/sr0", tmp_path, 120, 7)[:4] == ["makemkvcon", "mkv", "--robot", "--noscan"]
+@pytest.mark.asyncio
+async def test_rip_disc_for_one_title_passes_its_minlength(monkeypatch, tmp_path):
+    captured: dict[str, Any] = {}
+    fake = _FakeProc([b'MSG:5036,0,2,"done","%1 %2","0","titles"\n'])
+
+    async def fake_create_subprocess_exec(*args: Any, **_kwargs: Any) -> _FakeProc:
+        captured["argv"] = args
+        return fake
+
+    monkeypatch.setattr(makemkv_rip.asyncio, "create_subprocess_exec", fake_create_subprocess_exec)
+
+    await rip_disc(device_path="/dev/sr0", output_dir=tmp_path, minlength_seconds=60, title=2)
+
+    assert [arg for arg in captured["argv"] if arg.startswith("--minlength")] == ["--minlength=60"]
+    assert list(captured["argv"][-3:]) == ["dev:/dev/sr0", "2", str(tmp_path)]
+
+
+@pytest.mark.asyncio
+async def test_rip_disc_for_one_title_credits_the_file_named_by_that_title(monkeypatch, tmp_path):
+    """`makemkvcon mkv … 3` names its file after the title it was given (`_t03`), not after its
+    position in the run (`_t00`). Seen on a real DVD: title 1 wrote `C1_t01.mkv`."""
+    _stub_subprocess(
+        monkeypatch,
+        [
+            'PRGT:5024,0,"Saving all titles to MKV files"',
+            'MSG:5036,0,2,"Copy complete. 1 titles saved.","Copy complete. %1 %2","1","titles"',
+        ],
+    )
+    content = b"title-three" * 8
+    (tmp_path / "Disc_t03.mkv").write_bytes(content)
+
+    result = await rip_disc(device_path="/dev/sr0", output_dir=tmp_path, eligible_source_indexes=[3], title=3)
+
+    assert result.overall_error is None
+    assert result.titles[3].ok is True
+    assert result.titles[3].output_path == tmp_path / "Disc_t03.mkv"
+    assert result.titles[3].size_bytes == len(content)
+
+
+@pytest.mark.asyncio
+async def test_rip_disc_for_one_title_keeps_the_msg5003_reason_named_by_that_title(monkeypatch, tmp_path):
+    """A per-title run's MSG:5003 names the title's own output number, as its file does."""
+    _stub_subprocess(
+        monkeypatch,
+        [
+            'MSG:5003,0,2,"Failed to save title 3 to file Disc_t03.mkv",'
+            '"Failed to save title %1 to file %2","3","Disc_t03.mkv"',
+            'MSG:5036,0,2,"Copy complete. 0 titles saved.","Copy complete. %1 %2","0","titles"',
+        ],
+    )
+
+    result = await rip_disc(device_path="/dev/sr0", output_dir=tmp_path, eligible_source_indexes=[3], title=3)
+
+    assert result.titles[3].ok is False
+    assert result.titles[3].error is not None
+    assert result.titles[3].error.startswith("Failed to save title 3 to file Disc_t03.mkv")
 
 
 def _pending_state(**titles: tuple[bool, bool]) -> makemkv_stream.ParserState:
@@ -1204,50 +1247,37 @@ async def test_finish_pending_titles_without_a_callback_still_marks_done():
     assert state.titles[1].done_emitted
 
 
-async def test_attribute_outputs_pairs_eligible_indexes_with_files_in_rip_order(tmp_path):
+def test_attribute_outputs_pairs_eligible_indexes_with_files_in_rip_order(tmp_path):
     first = _write_title_file(tmp_path, 0, b"a" * 10)
     second = _write_title_file(tmp_path, 1, b"b" * 20)
-    out = await makemkv_rip._attribute_outputs(tmp_path, [4, 7], hash_outputs=False)
+    out = makemkv_rip._attribute_outputs(tmp_path, [4, 7])
     assert set(out) == {4, 7}
     assert out[4].ok and out[4].output_path == first and out[4].size_bytes == 10
     assert out[7].ok and out[7].output_path == second and out[7].size_bytes == 20
 
 
-async def test_attribute_outputs_leaves_extra_files_unclaimed(tmp_path):
+def test_attribute_outputs_leaves_extra_files_unclaimed(tmp_path):
     _write_title_file(tmp_path, 0)
     _write_title_file(tmp_path, 1)
-    out = await makemkv_rip._attribute_outputs(tmp_path, [3], hash_outputs=False)
+    out = makemkv_rip._attribute_outputs(tmp_path, [3])
     assert list(out) == [3]
 
 
-async def test_attribute_outputs_omits_eligible_indexes_without_a_file(tmp_path):
+def test_attribute_outputs_omits_eligible_indexes_without_a_file(tmp_path):
     _write_title_file(tmp_path, 0)
-    out = await makemkv_rip._attribute_outputs(tmp_path, [3, 5], hash_outputs=False)
+    out = makemkv_rip._attribute_outputs(tmp_path, [3, 5])
     assert list(out) == [3]
 
 
-async def test_attribute_outputs_hashes_when_asked(tmp_path):
-    path = _write_title_file(tmp_path, 0, b"hash me")
-    out = await makemkv_rip._attribute_outputs(tmp_path, [0], hash_outputs=True)
-    assert out[0].sha256 == await makemkv_rip.sha256_file(path)
-    assert out[0].sha256 is not None
-
-
-async def test_attribute_outputs_leaves_sha256_unset_without_hashing(tmp_path):
+def test_attribute_outputs_with_no_eligible_indexes_is_empty(tmp_path):
     _write_title_file(tmp_path, 0)
-    out = await makemkv_rip._attribute_outputs(tmp_path, [0], hash_outputs=False)
-    assert out[0].sha256 is None
+    assert makemkv_rip._attribute_outputs(tmp_path, []) == {}
 
 
-async def test_attribute_outputs_with_no_eligible_indexes_is_empty(tmp_path):
-    _write_title_file(tmp_path, 0)
-    assert await makemkv_rip._attribute_outputs(tmp_path, [], hash_outputs=True) == {}
-
-
-def test_output_files_in_rip_order_skips_files_without_a_title_suffix(tmp_path):
-    for name in ("disc_t01.mkv", "disc_t00.mkv", "stray.mkv", "notes.txt"):
+def test_output_files_by_number_keys_files_by_their_title_suffix_and_skips_the_rest(tmp_path):
+    for name in ("disc_t02.mkv", "disc_t00.mkv", "stray.mkv", "notes.txt"):
         (tmp_path / name).write_bytes(b"x")
-    assert makemkv_rip.output_files_in_rip_order(tmp_path) == [tmp_path / "disc_t00.mkv", tmp_path / "disc_t01.mkv"]
+    assert makemkv_rip.output_files_by_number(tmp_path) == {0: tmp_path / "disc_t00.mkv", 2: tmp_path / "disc_t02.mkv"}
 
 
 def _state_with_reasons(**reasons: str | None) -> makemkv_stream.ParserState:
@@ -1283,24 +1313,6 @@ def test_failed_titles_gives_the_generic_error_for_an_eligible_title_without_a_r
 def test_failed_titles_prefers_the_captured_reason_over_the_generic_error():
     out = makemkv_rip._failed_titles(_state_with_reasons(t4="read error"), [4], {})
     assert out == {4: RipResult(ok=False, error="read error")}
-
-
-def _with_read_errors(reason: str | None, count: int) -> makemkv_stream.ParserState:
-    state = _state_with_reasons(t0=reason)
-    state.titles[0].read_errors, state.titles[0].first_read_error = count, "Error 'x' occurred while reading"
-    return state
-
-
-def test_failed_titles_appends_the_read_errors_to_the_captured_reason():
-    out = makemkv_rip._failed_titles(_with_read_errors("Failed to save title 0", 2), [0], {})
-    expected = "Failed to save title 0 (2 disc read errors, first: Error 'x' occurred while reading)"
-    assert out == {0: RipResult(ok=False, error=expected)}
-
-
-def test_failed_titles_appends_the_read_errors_to_the_generic_error():
-    out = makemkv_rip._failed_titles(_with_read_errors(None, 1), [0], {})
-    expected = f"{_NO_MKV} (1 disc read error, first: Error 'x' occurred while reading)"
-    assert out == {0: RipResult(ok=False, error=expected)}
 
 
 def test_failed_titles_orders_captured_reasons_before_generic_failures():
@@ -1372,23 +1384,23 @@ async def _rip_optical_results(
         on_track_done=on_done,
         on_track_progress=None,
         min_length_seconds=min_length_seconds,
+        # A DVD or fallback Blu-ray: each numeric ref is its own MakeMKV title number.
+        title_numbers={t.source_ref: int(t.source_ref) for t in tracks},
     )
     return results
 
 
 async def test_rip_optical_credits_each_title_with_its_own_file_when_one_is_excluded(monkeypatch, tmp_path):
-    """MakeMKV writes `_t00`, `_t01`, `_t02` for titles 1, 2, 3. Title 1 is
-    excluded but still listed, so title 3 is paired with `_t02`, not `_t01`.
-    (Two titles are kept: with one, the fork rips that title on its own.)"""
+    """MakeMKV writes `_t00` for title 1 and `_t01` for title 3. Title 1 is
+    excluded but still listed, so title 3 is paired with `_t01`, not `_t00`."""
     _capture_makemkvcon(monkeypatch)
     (tmp_path / "DISC_t00.mkv").write_bytes(b"a" * 600)
-    (tmp_path / "DISC_t01.mkv").write_bytes(b"c" * 3600)
-    (tmp_path / "DISC_t02.mkv").write_bytes(b"b" * 7200)
-    tracks = [_view(1, 600, excluded=True), _view(2, 3600), _view(3, 7200)]
+    (tmp_path / "DISC_t01.mkv").write_bytes(b"b" * 7200)
+    tracks = [_view(1, 600, excluded=True), _view(3, 7200)]
 
     results = await _rip_optical_results(tmp_path, tracks, 120)
 
-    assert results["trk_3"].output_path == tmp_path / "DISC_t02.mkv"
+    assert results["trk_3"].output_path == tmp_path / "DISC_t01.mkv"
     assert results["trk_3"].size_bytes == 7200
     assert results["trk_1"].output_path == tmp_path / "DISC_t00.mkv"
     assert results["trk_1"].size_bytes == 600
@@ -1412,7 +1424,7 @@ async def test_rip_optical_rips_down_to_the_minimum_it_is_given(monkeypatch, tmp
 async def test_rip_optical_passes_a_higher_minimum_through(monkeypatch, tmp_path):
     captured = _capture_makemkvcon(monkeypatch)
 
-    await _rip_optical_results(tmp_path, [_view(1, 3000), _view(2, 3000)], 300)
+    await _rip_optical_results(tmp_path, [_view(1, 3000)], 300)
 
     assert "--minlength=300" in captured["argv"]
 
@@ -1434,8 +1446,7 @@ async def test_rip_optical_pairs_by_scan_length_when_the_session_minimum_is_abov
 
     results = await _rip_optical_results(tmp_path, tracks, rip_min_length_seconds(300, 60))
 
-    # Title 2 is the only title long enough, so the fork rips it on its own (no `--minlength`, MakeMKV's title id).
-    assert "--minlength=300" not in captured["argv"] and captured["argv"][-2] == "2"
+    assert "--minlength=300" in captured["argv"]
     assert results["trk_2"].output_path == tmp_path / "DISC_t00.mkv"
     assert results["trk_1"].output_path is None
     assert results["trk_1"].error == "track duration 90s below minlength=300s; makemkvcon skipped it"

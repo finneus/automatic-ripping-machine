@@ -1,20 +1,21 @@
 """Track-selection rule unit tests."""
 
+import json
+from pathlib import Path
+
 import pytest
 
 from arm_backend.track_selection import (
+    _clip_seconds,
     ALL_TRACKS_MIN_SECONDS,
-    MAKEMKV_MAIN_FEATURE_COMMENT,
-    MAIN_FEATURE_MIN_SECONDS,
-    MAIN_FEATURE_TIE_SECONDS,
-    main_feature_guess,
+    select_rip_tracks,
     select_tracks,
     select_tracks_for_review,
     select_tracks_on_miss,
 )
+from arm_common.title_classes import MAIN_FEATURE_MIN_SECONDS, TitleClass
 from arm_common import (
     DiscType,
-    IdentificationMode,
     MediaType,
     MissTitlesKept,
     OutputMode,
@@ -22,7 +23,7 @@ from arm_common import (
     TrackKind,
     TrackSelection,
 )
-from arm_common.schemas import ScanResult, ScanTitle
+from arm_common.schemas import BdPlaylist, ScanResult, ScanTitle
 
 
 def _preset(rule: TrackSelection) -> RipPreset:
@@ -32,7 +33,6 @@ def _preset(rule: TrackSelection) -> RipPreset:
         media_type=MediaType.MOVIE,
         is_builtin=False,
         track_selection=rule,
-        identification_mode=IdentificationMode.REQUIRED,
         output_mode=OutputMode.TRACKS,
     )
 
@@ -108,6 +108,19 @@ def test_cd_emits_audio_tracks():
 # --- select_tracks_for_review (timed review gate: persist ALL, default excluded) ---
 
 
+def test_cd_review_persists_every_audio_track_and_the_custom_filter_sets_the_defaults():
+    scan = ScanResult(
+        disc_type=DiscType.CD,
+        titles=[ScanTitle(index=i, duration_seconds=60 * i) for i in range(1, 4)],
+    )
+    every = select_tracks_for_review("job_01JZXR7K3M5Q8N4VWA00000001", scan, _preset(TrackSelection.ALL_TRACKS))
+    assert [(t.kind, t.excluded) for t in every] == [(TrackKind.AUDIO_TRACK, False)] * 3
+    preset = _preset(TrackSelection.CUSTOM)
+    preset.track_filters_json = {"min_duration_seconds": 120}
+    filtered = select_tracks_for_review("job_01JZXR7K3M5Q8N4VWA00000001", scan, preset)
+    assert [(t.index, t.excluded) for t in filtered] == [(1, True), (2, False), (3, False)]
+
+
 def test_review_persists_all_titles_with_main_feature_defaults():
     """MAIN_FEATURE keeps only the longest title; review persists ALL of them,
     marking the non-kept ones excluded by default."""
@@ -154,7 +167,6 @@ def _iso_preset() -> RipPreset:
         media_type=MediaType.ISO,
         is_builtin=True,
         track_selection=TrackSelection.ALL_TRACKS,
-        identification_mode=IdentificationMode.SKIP,
         output_mode=OutputMode.ISO,
     )
 
@@ -194,7 +206,6 @@ def _backup_preset() -> RipPreset:
         media_type=MediaType.ISO,
         is_builtin=True,
         track_selection=TrackSelection.ALL_TRACKS,
-        identification_mode=IdentificationMode.SKIP,
         output_mode=OutputMode.FOLDER,
     )
 
@@ -228,279 +239,6 @@ def test_review_folder_preset_persists_the_single_backup():
     scan = ScanResult(disc_type=DiscType.BLURAY, titles=[ScanTitle(index=0, duration_seconds=7200)])
     tracks = select_tracks_for_review("job_01JZXR7K3M5Q8N4VWA00000001", scan, _backup_preset())
     assert [(t.kind, t.excluded) for t in tracks] == [(TrackKind.DISC_BACKUP, False)]
-
-
-# --- main feature among same-length variants (one per language group) ---------------------------------------------
-
-
-def _variants(*titles: tuple[int, list[str], int]) -> ScanResult:
-    """A Blu-ray whose titles are (duration, audio languages, size) in index order."""
-    return ScanResult(
-        disc_type=DiscType.BLURAY,
-        titles=[
-            ScanTitle(index=i, duration_seconds=d, audio_languages=langs, size_bytes=size)
-            for i, (d, langs, size) in enumerate(titles)
-        ],
-    )
-
-
-# Skyfall on UHD: the film three times at the same length.
-_SKYFALL = _variants(
-    (8590, ["eng", "jpn"], 56_000),
-    (8590, ["eng", "ces", "deu", "fra", "hun", "ita", "pol", "spa"], 61_800),
-    (8590, ["eng", "ces", "deu", "fra", "hun", "ita", "jpn", "pol", "spa"], 62_800),
-)
-
-
-def _main(scan: ScanResult, preferred: tuple[str, ...] = ()) -> str:
-    tracks = select_tracks("job_01JZXR7K3M5Q8N4VWA00000001", scan, _preset(TrackSelection.MAIN_FEATURE), preferred)
-    assert len(tracks) == 1
-    return tracks[0].source_ref
-
-
-def test_main_feature_prefers_the_variant_with_the_preferred_languages():
-    scan = _variants((8590, ["eng", "jpn"], 63_000), (8590, ["deu", "eng"], 56_000), (8590, ["fra"], 70_000))
-    assert _main(scan, ("deu", "eng")) == "1"
-
-
-def test_main_feature_ranks_preferred_languages_in_order():
-    scan = _variants((8590, ["eng"], 70_000), (8590, ["deu"], 50_000))
-    assert _main(scan, ("deu", "eng")) == "1"
-
-
-def test_main_feature_without_a_preference_takes_the_most_languages_then_the_largest():
-    assert _main(_SKYFALL) == "2"
-    same_languages = _variants((8590, ["deu", "eng"], 50_000), (8590, ["eng", "deu"], 60_000))
-    assert _main(same_languages) == "1"
-
-
-def test_main_feature_without_language_data_takes_the_largest_variant():
-    assert _main(_variants((8590, [], 56_000), (8590, [], 62_800), (8590, [], 61_800))) == "1"
-
-
-def test_main_feature_full_tie_keeps_the_first_title():
-    assert _main(_variants((8590, ["eng"], 100), (8590, ["eng"], 100))) == "0"
-
-
-def _localised(*languages: str | None) -> ScanResult:
-    """A Blu-ray with the film once per language, same audio and size, told apart only by the title language: the
-    Star Wars UHDs carry four such playlists (opening text and credits in English, French, German, Italian)."""
-    return ScanResult(
-        disc_type=DiscType.BLURAY,
-        titles=[
-            ScanTitle(
-                index=i,
-                duration_seconds=8407,
-                audio_languages=["eng", "fra", "deu", "ita"],
-                size_bytes=56_000,
-                metadata_language=lang,
-            )
-            for i, lang in enumerate(languages)
-        ],
-    )
-
-
-def test_main_feature_picks_the_variant_whose_title_language_is_preferred():
-    scan = _localised("fra", "ita", "deu", "eng")
-    assert _main(scan, ("deu", "eng")) == "2"
-    assert _main(scan, ("eng", "deu")) == "3"
-
-
-def test_main_feature_title_language_falls_through_the_preference_order():
-    assert _main(_localised("fra", "eng", None), ("deu", "eng")) == "1"
-
-
-def test_main_feature_title_language_never_outweighs_the_audio_languages():
-    """A variant with a preferred audio language beats one that only carries a preferred title language."""
-    scan = ScanResult(
-        disc_type=DiscType.BLURAY,
-        titles=[
-            ScanTitle(index=0, duration_seconds=8407, audio_languages=["eng"], size_bytes=1, metadata_language="deu"),
-            ScanTitle(index=1, duration_seconds=8407, audio_languages=["deu"], size_bytes=1, metadata_language="eng"),
-        ],
-    )
-    assert _main(scan, ("deu", "eng")) == "1"
-
-
-def test_main_feature_without_a_preference_ignores_the_title_language():
-    assert _main(_localised("fra", "deu")) == "0"
-
-
-def test_main_feature_variant_window_is_measured_from_the_longest_title():
-    near = 9000 - MAIN_FEATURE_TIE_SECONDS
-    far = 9000 - MAIN_FEATURE_TIE_SECONDS - 1
-    assert _main(_variants((9000, ["eng"], 10), (near, ["deu", "eng"], 10)), ("deu",)) == "1"
-    assert _main(_variants((9000, ["eng"], 10), (far, ["deu", "eng"], 10)), ("deu",)) == "0"
-
-
-def test_review_keeps_the_preferred_variant_and_excludes_the_others():
-    tracks = select_tracks_for_review(
-        "job_01JZXR7K3M5Q8N4VWA00000001", _SKYFALL, _preset(TrackSelection.MAIN_FEATURE), ("deu", "eng")
-    )
-    assert [t.excluded for t in tracks] == [True, True, False]
-
-
-def _bluray(*titles: tuple[int, str, str | None]) -> ScanResult:
-    """(minutes, source, segment map) per title, in index order."""
-    return ScanResult(
-        disc_type=DiscType.BLURAY,
-        titles=[
-            ScanTitle(index=i, duration_seconds=m * 60, source_name=src, segment_map=seg)
-            for i, (m, src, seg) in enumerate(titles)
-        ],
-    )
-
-
-def test_main_feature_never_picks_the_bare_clip_of_a_listed_playlist():
-    """#693: the clip is listed first and as long as the playlist, but the playlist carries the chapters."""
-    scan = _bluray((127, "00294.m2ts", None), (127, "00801.mpls", "294"), (2, "01167.mpls", "582"))
-    tracks = select_tracks("job_01JZXR7K3M5Q8N4VWA00000001", scan, _preset(TrackSelection.MAIN_FEATURE))
-    assert [t.index for t in tracks] == [1]
-
-
-def test_main_feature_falls_back_to_the_clips_when_every_title_is_one():
-    scan = _bluray((127, "00294.m2ts", None), (127, "00294.m2ts", None))
-    # No playlist plays them, so neither is a duplicate; the first longest wins as before.
-    tracks = select_tracks("job_01JZXR7K3M5Q8N4VWA00000001", scan, _preset(TrackSelection.MAIN_FEATURE))
-    assert [t.index for t in tracks] == [0]
-
-
-def test_all_tracks_keeps_bare_clips_so_files_still_pair_with_titles():
-    scan = _bluray((127, "00801.mpls", "294"), (127, "00294.m2ts", None))
-    tracks = select_tracks("job_01JZXR7K3M5Q8N4VWA00000001", scan, _preset(TrackSelection.ALL_TRACKS))
-    assert [t.index for t in tracks] == [0, 1]
-
-
-def test_review_starts_bare_clips_excluded():
-    scan = _bluray((127, "00801.mpls", "294"), (127, "00294.m2ts", None), (5, "00300.mpls", "300"))
-    rows = select_tracks_for_review("job_01JZXR7K3M5Q8N4VWA00000001", scan, _preset(TrackSelection.ALL_TRACKS))
-    assert [(r.index, r.excluded) for r in rows] == [(0, False), (1, True), (2, False)]
-
-
-def _commented(*titles: tuple[int, str | None]) -> ScanResult:
-    """(minutes, MakeMKV comment) per title, in index order."""
-    return ScanResult(
-        disc_type=DiscType.BLURAY,
-        titles=[ScanTitle(index=i, duration_seconds=m * 60, comment=c) for i, (m, c) in enumerate(titles)],
-    )
-
-
-def test_main_feature_takes_the_title_makemkv_marks_over_a_longer_decoy():
-    """A decoy playlist runs longer than the film; MakeMKV's `FPL_MainFeature` comment names the film."""
-    scan = _commented((130, None), (121, MAKEMKV_MAIN_FEATURE_COMMENT), (131, None))
-    assert _main(scan) == "1"
-
-
-def test_main_feature_ranks_several_marked_titles_by_the_usual_rule():
-    scan = _commented((121, MAKEMKV_MAIN_FEATURE_COMMENT), (140, None), (123, MAKEMKV_MAIN_FEATURE_COMMENT))
-    assert _main(scan) == "2"
-
-
-def test_main_feature_ignores_other_makemkv_comments():
-    scan = _commented((121, "SF_Trailer"), (130, None))
-    assert _main(scan) == "1"
-
-
-def test_review_excludes_the_decoys_next_to_the_marked_title():
-    scan = _commented((130, None), (121, MAKEMKV_MAIN_FEATURE_COMMENT))
-    rows = select_tracks_for_review("job_01JZXR7K3M5Q8N4VWA00000001", scan, _preset(TrackSelection.MAIN_FEATURE))
-    assert [(r.index, r.excluded) for r in rows] == [(0, True), (1, False)]
-
-
-# --- TheDiscDB's main movie among the variants (segment maps) -----------------------------------------------------
-
-
-def _segment_variants(*maps: str) -> ScanResult:
-    """The Force Awakens UHD (European pressing): four playlists, same length, audio and title language; only the
-    first clip (the opening text) differs."""
-    return ScanResult(
-        disc_type=DiscType.BLURAY,
-        titles=[
-            ScanTitle(
-                index=i,
-                duration_seconds=8286,
-                audio_languages=["eng", "fra", "deu", "ita"],
-                size_bytes=58_000,
-                metadata_language="eng",
-                segment_map=segment_map,
-            )
-            for i, segment_map in enumerate(maps)
-        ],
-    )
-
-
-_FORCE_AWAKENS = _segment_variants("59,56", "57,56", "58,56", "55,56")  # 00802, 00803, 00801, 00800
-
-
-def _main_with(scan: ScanResult, reference: frozenset[str], preferred: tuple[str, ...] = ("deu", "eng")) -> str:
-    tracks = select_tracks(
-        "job_01JZXR7K3M5Q8N4VWA00000001", scan, _preset(TrackSelection.MAIN_FEATURE), preferred, reference
-    )
-    return tracks[0].source_ref
-
-
-def test_main_feature_takes_the_variant_that_plays_thediscdbs_main_movie():
-    assert _main_with(_FORCE_AWAKENS, frozenset({"901,902", "55,56"})) == "3"
-
-
-def test_main_feature_ignores_a_reference_no_variant_plays():
-    assert _main_with(_FORCE_AWAKENS, frozenset({"901,902"})) == _main(_FORCE_AWAKENS, ("deu", "eng"))
-
-
-def test_main_feature_reference_never_reaches_a_shorter_title():
-    scan = _variants((8590, ["eng"], 10), (3000, ["eng"], 10))
-    scan.titles[1].segment_map = "55,56"
-    assert _main_with(scan, frozenset({"55,56"})) == "0"
-
-
-def test_review_keeps_the_reference_variant_and_excludes_the_rest():
-    rows = select_tracks_for_review(
-        "job_01JZXR7K3M5Q8N4VWA00000001",
-        _FORCE_AWAKENS,
-        _preset(TrackSelection.MAIN_FEATURE),
-        ("deu", "eng"),
-        frozenset({"55,56"}),
-    )
-    assert [(t.source_ref, t.excluded) for t in rows] == [("0", True), ("1", True), ("2", True), ("3", False)]
-
-
-# --- a main feature that was only a guess between equal variants ---------------------------------------------------
-
-
-def test_guess_lists_the_variants_that_tie_on_every_signal():
-    guessed = main_feature_guess(_FORCE_AWAKENS, _preset(TrackSelection.MAIN_FEATURE), ("deu", "eng"))
-    assert [t.index for t in guessed] == [0, 1, 2, 3]
-
-
-def test_size_alone_is_no_evidence():
-    """Episode V: the four variants differ by a few bytes (a longer translated opening); the largest is no better."""
-    scan = _FORCE_AWAKENS.model_copy(deep=True)
-    scan.titles[3].size_bytes = 58_001
-    assert len(main_feature_guess(scan, _preset(TrackSelection.MAIN_FEATURE))) == 4
-
-
-def test_no_guess_when_thediscdb_names_the_variant():
-    reference = frozenset({"55,56"})
-    assert main_feature_guess(_FORCE_AWAKENS, _preset(TrackSelection.MAIN_FEATURE), ("deu",), reference) == []
-
-
-def test_no_guess_when_the_languages_tell_the_variants_apart():
-    assert main_feature_guess(_SKYFALL, _preset(TrackSelection.MAIN_FEATURE)) == []
-    assert main_feature_guess(_localised("fra", "eng"), _preset(TrackSelection.MAIN_FEATURE), ("eng",)) == []
-
-
-def test_two_of_three_variants_can_tie_above_the_third():
-    scan = _localised("eng", "eng", "fra")
-    assert [t.index for t in main_feature_guess(scan, _preset(TrackSelection.MAIN_FEATURE), ("eng",))] == [0, 1]
-
-
-def test_no_guess_for_a_single_feature_another_preset_or_another_disc():
-    single = _variants((8590, ["eng"], 10), (600, ["eng"], 10))
-    assert main_feature_guess(single, _preset(TrackSelection.MAIN_FEATURE)) == []
-    assert main_feature_guess(_FORCE_AWAKENS, _preset(TrackSelection.ALL_TRACKS)) == []
-    cd = ScanResult(disc_type=DiscType.CD, titles=[ScanTitle(index=0, duration_seconds=200)])
-    assert main_feature_guess(cd, _preset(TrackSelection.MAIN_FEATURE)) == []
-    assert main_feature_guess(ScanResult(disc_type=DiscType.BLURAY), _preset(TrackSelection.MAIN_FEATURE)) == []
 
 
 # --- select_tracks_on_miss (a disc that missed identification) ---
@@ -537,3 +275,402 @@ def test_miss_all_on_a_cd_keeps_every_audio_track():
     tracks = select_tracks_on_miss(_MISS_JOB, scan, _preset(TrackSelection.ALL_TRACKS), MissTitlesKept.ALL)
     assert [t.kind for t in tracks] == [TrackKind.AUDIO_TRACK] * 3
     assert all(not t.excluded for t in tracks)
+
+
+# --- Blu-ray title classification (#705) ---
+
+_JOB = "job_01JZXR7K3M5Q8N4VWA00000001"
+_DECOY_JSON = (
+    Path(__file__).resolve().parents[3] / "packages/arm_common/tests/fixtures/scan_titles/bd_decoy_playlists.json"
+)
+
+
+def _decoy_scan(disc_type: DiscType = DiscType.BLURAY) -> ScanResult:
+    titles = [ScanTitle.model_validate(t) for t in json.loads(_DECOY_JSON.read_text())]
+    return ScanResult(disc_type=disc_type, titles=titles)
+
+
+def _bd_title(index: int, duration: int, clips: list[int]) -> ScanTitle:
+    return ScanTitle(
+        index=index,
+        duration_seconds=duration,
+        source_file=f"{index:05d}.mpls",
+        segment_map=clips,
+        segment_count=len(clips),
+    )
+
+
+def _edition_scan() -> ScanResult:
+    theatrical = list(range(1, 21))
+    return ScanResult(
+        disc_type=DiscType.BLURAY,
+        titles=[
+            _bd_title(0, 100 * 60, theatrical),
+            _bd_title(1, 117 * 60, theatrical + [30, 31, 32, 33]),
+            _bd_title(2, 100 * 60, theatrical[::-1]),
+        ],
+    )
+
+
+def test_decoy_disc_main_feature_picks_real_feature_not_copy_disclaimer():
+    tracks = select_tracks(_JOB, _decoy_scan(), _preset(TrackSelection.MAIN_FEATURE))
+    assert [t.index for t in tracks] == [0]
+
+
+def test_decoy_disc_all_tracks_drops_decoys_and_variant():
+    tracks = select_tracks(_JOB, _decoy_scan(), _preset(TrackSelection.ALL_TRACKS))
+    assert [t.index for t in tracks] == [0, 1, 3, 4, 5, 6, 7, 8, 9, 10]
+
+
+def test_decoy_disc_archive_honours_classification():
+    tracks = select_tracks(_JOB, _decoy_scan(), _preset(TrackSelection.ARCHIVE))
+    assert len(tracks) == 10
+    assert 2 not in {t.index for t in tracks}
+
+
+def test_decoy_disc_review_persists_all_and_excludes_non_kept():
+    tracks = select_tracks_for_review(_JOB, _decoy_scan(), _preset(TrackSelection.ALL_TRACKS))
+    assert len(tracks) == 309
+    assert sum(1 for t in tracks if t.excluded) == 299
+
+
+def test_decoy_disc_as_dvd_is_unclassified():
+    tracks = select_tracks(_JOB, _decoy_scan(DiscType.DVD), _preset(TrackSelection.ALL_TRACKS))
+    assert len(tracks) == 309
+
+
+def _undescribed_decoy_scan() -> ScanResult:
+    scan = _decoy_scan()
+    for t in scan.titles:
+        t.playlist_name = None
+    return scan
+
+
+def test_preferred_breaks_the_tie_when_no_title_has_a_playlist_name():
+    tracks = select_tracks(
+        _JOB, _undescribed_decoy_scan(), _preset(TrackSelection.MAIN_FEATURE), preferred=frozenset({"11"})
+    )
+    assert [t.index for t in tracks] == [11]
+
+
+def test_preferred_reaches_the_review_defaults():
+    tracks = select_tracks_for_review(
+        _JOB, _undescribed_decoy_scan(), _preset(TrackSelection.MAIN_FEATURE), preferred=frozenset({"11"})
+    )
+    assert {t.index for t in tracks if not t.excluded} == {11}
+
+
+def test_custom_allowlist_keeps_a_decoy():
+    preset = _preset(TrackSelection.CUSTOM)
+    preset.track_filters_json = {"title_indices": [11]}
+    tracks = select_tracks(_JOB, _decoy_scan(), preset)
+    assert [t.index for t in tracks] == [11]
+
+
+def test_custom_without_allowlist_filters_the_candidates():
+    preset = _preset(TrackSelection.CUSTOM)
+    preset.track_filters_json = {"min_duration_seconds": 3600}
+    tracks = select_tracks(_JOB, _decoy_scan(), preset)
+    assert [t.index for t in tracks] == [0]
+
+
+def test_main_feature_ticks_every_edition():
+    tracks = select_tracks(_JOB, _edition_scan(), _preset(TrackSelection.MAIN_FEATURE))
+    assert [t.index for t in tracks] == [0, 1]
+
+
+def test_all_tracks_ticks_every_edition_but_not_its_decoy():
+    tracks = select_tracks(_JOB, _edition_scan(), _preset(TrackSelection.ALL_TRACKS))
+    assert [t.index for t in tracks] == [0, 1]
+
+
+def test_all_tracks_keeps_same_clip_episodes_of_different_runtimes():
+    # A TV disc may store several episodes in one stream: the play-all and
+    # each episode list the same clip. Only their runtimes tell them apart,
+    # and ALL_TRACKS must keep every episode.
+    scan = ScanResult(
+        disc_type=DiscType.BLURAY,
+        titles=[
+            _bd_title(0, 67 * 60, [1]),
+            _bd_title(1, 22 * 60, [1]),
+            _bd_title(2, 23 * 60, [1]),
+            _bd_title(3, 22 * 60, [1]),
+        ],
+    )
+    tracks = select_tracks(_JOB, scan, _preset(TrackSelection.ALL_TRACKS))
+    assert [t.index for t in tracks] == [0, 1, 2]  # 3 is a duplicate of 1: same clip, same runtime
+    assert [t.index for t in select_tracks(_JOB, scan, _preset(TrackSelection.MAIN_FEATURE))] == [0]
+
+
+def test_preferred_reaches_the_rip_start_selection():
+    tracks = select_rip_tracks(
+        _JOB, _undescribed_decoy_scan(), _preset(TrackSelection.MAIN_FEATURE), preferred=frozenset({"11"})
+    )
+    assert {t.index for t in tracks if not t.excluded} == {11}
+
+
+def test_preferred_reaches_the_miss_selection():
+    tracks = select_tracks_on_miss(
+        _JOB,
+        _undescribed_decoy_scan(),
+        _preset(TrackSelection.MAIN_FEATURE),
+        MissTitlesKept.PRESET,
+        preferred=frozenset({"11"}),
+    )
+    assert {t.index for t in tracks if not t.excluded} == {11}
+
+
+def test_review_tracks_carry_scan_fields_and_verdicts():
+    tracks = {t.index: t for t in select_tracks_for_review(_JOB, _decoy_scan(), _preset(TrackSelection.ALL_TRACKS))}
+    feature, variant, decoy = tracks[0], tracks[2], tracks[20]
+    assert (feature.source_file, feature.playlist_name) == ("00202.mpls", "FPL_MainFeature")
+    assert (feature.title_class, feature.title_class_ref) == (TitleClass.PRIMARY, None)
+    assert (variant.title_class, variant.title_class_ref) == (TitleClass.VARIANT, "0")
+    assert (decoy.title_class, decoy.title_class_ref) == (TitleClass.DECOY, "0")
+
+
+def test_selected_tracks_carry_verdicts_too():
+    tracks = select_tracks(_JOB, _decoy_scan(), _preset(TrackSelection.ARCHIVE))
+    assert {t.title_class for t in tracks} == {TitleClass.PRIMARY}
+    assert all(t.title_class_ref is None and t.source_file for t in tracks)
+
+
+def test_dvd_tracks_keep_source_file_but_have_no_verdict():
+    tracks = select_tracks(_JOB, _decoy_scan(DiscType.DVD), _preset(TrackSelection.ARCHIVE))
+    assert all(t.title_class is None and t.title_class_ref is None for t in tracks)
+    assert tracks[0].source_file == "00202.mpls"
+    assert tracks[0].playlist_name == "FPL_MainFeature"
+
+
+def _playlist(name: str, clips: list[int], seconds: list[float]) -> BdPlaylist:
+    return BdPlaylist(name=name, clips=clips, clip_seconds=seconds, duration_seconds=int(sum(seconds)), chapter_count=0)
+
+
+def test_clip_seconds_none_without_playlists():
+    assert _clip_seconds(_edition_scan()) is None
+
+
+def test_clip_seconds_one_playlist():
+    scan = _edition_scan().model_copy(update={"playlists": [_playlist("1.mpls", [1, 2], [10.0, 20.5])]})
+    assert _clip_seconds(scan) == {1: 10.0, 2: 20.5}
+
+
+def test_clip_seconds_takes_the_longest_play_of_a_shared_clip():
+    playlists = [_playlist("1.mpls", [1, 2], [10.0, 20.0]), _playlist("2.mpls", [2, 3], [99.0, 30.0])]
+    scan = _edition_scan().model_copy(update={"playlists": playlists})
+    assert _clip_seconds(scan) == {1: 10.0, 2: 99.0, 3: 30.0}
+
+
+def test_clip_seconds_skips_and_logs_a_playlist_with_mismatched_lists(caplog):
+    playlists = [_playlist("1.mpls", [1, 2, 3], [10.0, 20.0]), _playlist("2.mpls", [4], [40.0])]
+    scan = _edition_scan().model_copy(update={"playlists": playlists})
+    with caplog.at_level("WARNING", logger="arm_backend.track_selection"):
+        assert _clip_seconds(scan) == {4: 40.0}
+    assert "playlist 1.mpls lists 3 clips and 2 durations" in caplog.text
+
+
+def _disclaimer_scan(playlists: list[BdPlaylist]) -> ScanResult:
+    # Title durations say the disclaimer cut adds 500 s; clip 9 is really 60 s.
+    titles = [_bd_title(0, 6000, [1, 2, 3]), _bd_title(1, 6500, [1, 2, 3, 9])]
+    return ScanResult(disc_type=DiscType.BLURAY, titles=titles, playlists=playlists)
+
+
+def test_makemkv_durations_alone_call_a_disclaimer_cut_an_edition():
+    # Without the structure, the title durations are all there is: the cut looks 500 s longer.
+    tracks = select_tracks(_JOB, _disclaimer_scan([]), _preset(TrackSelection.ARCHIVE))
+    assert {t.index: t.title_class for t in tracks} == {0: TitleClass.EDITION, 1: TitleClass.EDITION}
+
+
+# With playlists the scan is a structure scan: the candidates are the playlists themselves (indexed by name
+# order) and the clip timings decide what a cut adds.
+_BASE = _playlist("00800.mpls", [1, 2, 3], [2000.0, 2000.0, 2000.0])
+
+
+def test_clip_durations_turn_a_disclaimer_cut_into_a_variant():
+    cut = _playlist("00801.mpls", [1, 2, 3, 9], [2000.0, 2000.0, 2000.0, 60.0])
+    scan = ScanResult(disc_type=DiscType.BLURAY, playlists=[_BASE, cut])
+    tracks = select_tracks_for_review(_JOB, scan, _preset(TrackSelection.ARCHIVE))
+    assert {t.source_ref: t.title_class for t in tracks} == {
+        "00800.mpls": TitleClass.PRIMARY,
+        "00801.mpls": TitleClass.VARIANT,
+    }
+    assert [t.source_ref for t in tracks if not t.excluded] == ["00800.mpls"]
+
+
+def test_a_cut_that_plays_more_of_a_shared_clip_is_kept_whatever_its_extra_clip():
+    # The longer cut plays clip 3 for 440 s more and adds a 60 s clip. The short extra does not make it a
+    # variant: the runtimes are 500 s apart.
+    longer = _playlist("00801.mpls", [1, 2, 3, 9], [2000.0, 2000.0, 2440.0, 60.0])
+    scan = ScanResult(disc_type=DiscType.BLURAY, playlists=[_BASE, longer])
+    tracks = select_tracks(_JOB, scan, _preset(TrackSelection.ARCHIVE))
+    assert {t.source_ref: t.title_class for t in tracks} == {
+        "00800.mpls": TitleClass.EDITION,
+        "00801.mpls": TitleClass.EDITION,
+    }
+
+
+def test_main_feature_is_not_a_variant_of_a_preview_that_plays_part_of_its_clip():
+    # The preview plays 300 s of clip 5; the feature plays it whole and adds 90 s of credits.
+    preview = _playlist("00010.mpls", [5], [300.0])
+    feature = _playlist("00800.mpls", [5, 6], [7200.0, 90.0])
+    scan = ScanResult(disc_type=DiscType.BLURAY, playlists=[preview, feature])
+    tracks = select_tracks(_JOB, scan, _preset(TrackSelection.MAIN_FEATURE))
+    assert [t.source_ref for t in tracks] == ["00800.mpls"]
+
+
+def test_a_recap_playing_a_minute_of_a_clip_does_not_shrink_a_real_cut():
+    # The extended cut adds 600 s of clip 9; a low-numbered recap (too short to be a candidate) plays 60 s
+    # of the same clip. The longest play counts, so both cuts stay editions.
+    recap = _playlist("00001.mpls", [9], [60.0])
+    extended = _playlist("00801.mpls", [1, 2, 3, 9], [2000.0, 2000.0, 2000.0, 600.0])
+    scan = ScanResult(disc_type=DiscType.BLURAY, playlists=[recap, _BASE, extended])
+    tracks = select_tracks(_JOB, scan, _preset(TrackSelection.ALL_TRACKS))
+    assert {t.source_ref: t.title_class for t in tracks} == {
+        "00800.mpls": TitleClass.EDITION,
+        "00801.mpls": TitleClass.EDITION,
+    }
+
+
+def test_a_disclaimer_cut_whose_extra_clip_plays_longer_elsewhere_is_kept():
+    # The disclaimer cut plays 60 s of a 500 s featurette clip another playlist plays whole. The longest play
+    # is the clip's length, so the cut is not a variant: the merge errs on the side of keeping a title.
+    featurette = _playlist("00001.mpls", [9], [500.0])
+    cut = _playlist("00801.mpls", [1, 2, 3, 9], [2000.0, 2000.0, 2000.0, 60.0])
+    scan = ScanResult(disc_type=DiscType.BLURAY, playlists=[featurette, _BASE, cut])
+    tracks = select_tracks(_JOB, scan, _preset(TrackSelection.ALL_TRACKS))
+    assert [t.source_ref for t in tracks] == ["00001.mpls", "00800.mpls", "00801.mpls"]
+    assert {t.title_class for t in tracks} == {TitleClass.PRIMARY}
+
+
+def _repeat_scan() -> ScanResult:
+    film = BdPlaylist(
+        name="00001.mpls", clips=[1, 2, 3, 4, 5], clip_seconds=[1200.0] * 5, duration_seconds=6000, chapter_count=10
+    )
+    repeat = BdPlaylist(name="00222.mpls", clips=[3], clip_seconds=[1200.0], duration_seconds=1200, chapter_count=1)
+    listed = [_bd_title(0, 6000, [1, 2, 3, 4, 5])]
+    listed[0].source_file = "00001.mpls"
+    return ScanResult(disc_type=DiscType.BLURAY, titles=listed, playlists=[film, repeat])
+
+
+def test_unlisted_titles_reach_the_classifier():
+    rippable = frozenset({"00001.mpls"})
+    tracks = {
+        t.source_ref: t
+        for t in select_tracks_for_review(_JOB, _repeat_scan(), _preset(TrackSelection.ARCHIVE), rippable=rippable)
+    }
+    assert tracks["00222.mpls"].title_class == TitleClass.REPEAT
+    assert tracks["00222.mpls"].title_class_ref == "00001.mpls"
+    assert tracks["00001.mpls"].title_class == TitleClass.PRIMARY
+
+
+def test_no_title_is_unlisted_before_makemkv_reports():
+    scan = _repeat_scan().model_copy(update={"titles": []})
+    tracks = {t.source_ref: t for t in select_tracks_for_review(_JOB, scan, _preset(TrackSelection.ARCHIVE))}
+    assert tracks["00222.mpls"].title_class == TitleClass.PRIMARY
+
+
+def _decoy_pair_scan() -> ScanResult:
+    clips = list(range(1, 21))
+    film = _playlist("00001.mpls", clips, [360.0] * 20)
+    decoy = _playlist("00002.mpls", clips[::-1], [360.0] * 20)
+    return ScanResult(disc_type=DiscType.BLURAY, playlists=[film, decoy])
+
+
+def test_an_operator_pick_is_classified_and_ticked_as_the_kept_title():
+    preset = _preset(TrackSelection.MAIN_FEATURE)
+    before = {
+        t.source_ref: (t.title_class, t.excluded) for t in select_tracks_for_review(_JOB, _decoy_pair_scan(), preset)
+    }
+    assert before == {"00001.mpls": (TitleClass.PRIMARY, False), "00002.mpls": (TitleClass.DECOY, True)}
+    picked = select_tracks_for_review(_JOB, _decoy_pair_scan(), preset, picks=frozenset({"00002.mpls"}))
+    assert {t.source_ref: (t.title_class, t.title_class_ref, t.excluded) for t in picked} == {
+        "00001.mpls": (TitleClass.DECOY, "00002.mpls", True),
+        "00002.mpls": (TitleClass.PRIMARY, None, False),
+    }
+    assert [t.source_ref for t in select_tracks(_JOB, _decoy_pair_scan(), preset, picks=frozenset({"00002.mpls"}))] == [
+        "00002.mpls"
+    ]
+
+
+def test_a_pick_on_a_title_that_is_no_candidate_changes_nothing():
+    preset = _preset(TrackSelection.MAIN_FEATURE)
+    plain = select_tracks_for_review(_JOB, _decoy_pair_scan(), preset)
+    picked = select_tracks_for_review(_JOB, _decoy_pair_scan(), preset, picks=frozenset({"00999.mpls"}))
+    assert [(t.title_class, t.excluded) for t in picked] == [(t.title_class, t.excluded) for t in plain]
+
+
+def _localised(
+    *variants: tuple[list[str], str | None], clips: list[list[int]] | None = None, seconds: list[int] | None = None
+) -> ScanResult:
+    """A Blu-ray that carries the film once per variant: (audio languages, MakeMKV's title language)."""
+    return ScanResult(
+        disc_type=DiscType.BLURAY,
+        titles=[
+            ScanTitle(
+                index=i,
+                duration_seconds=seconds[i] if seconds else 8400,
+                source_file=f"0080{i}.mpls",
+                segment_map=clips[i] if clips else [100 + i, 200 + i],
+                audio_languages=audio,
+                metadata_language=language,
+            )
+            for i, (audio, language) in enumerate(variants)
+        ],
+    )
+
+
+def _main(scan: ScanResult, *languages: str, preferred: frozenset[str] = frozenset()) -> list[str]:
+    preset = _preset(TrackSelection.MAIN_FEATURE)
+    return [t.source_ref for t in select_tracks("job_x", scan, preset, languages=languages, preferred=preferred)]
+
+
+def test_main_feature_is_the_variant_with_the_preferred_audio_in_order():
+    scan = _localised((["eng", "jpn"], None), (["eng", "deu"], None), (["deu", "fra", "ita"], None))
+    assert _main(scan, "eng", "deu") == ["1"]
+    assert _main(scan, "deu", "jpn") == ["2"]
+    assert _main(scan) == ["2"]
+
+
+def test_main_feature_with_equal_audio_is_the_one_makemkv_marks_with_the_first_language():
+    both = ["eng", "deu"]
+    scan = _localised((both, "fra"), (both, "eng"), (both, "deu"))
+    assert _main(scan, "deu", "eng") == ["2"]
+    assert _main(scan, "jpn", "eng") == ["1"]
+
+
+def test_main_feature_title_language_never_outweighs_the_audio():
+    assert _main(_localised((["eng"], "deu"), (["deu"], "eng")), "deu") == ["1"]
+
+
+def test_a_much_shorter_title_is_no_variant_of_the_main_feature():
+    scan = _localised((["eng"], None), (["deu"], None), (["deu"], None), seconds=[8400, 8340, 8339])
+    assert _main(scan, "deu") == ["1"]
+    assert _main(_localised((["eng"], None), (["deu"], None), seconds=[8400, 8339]), "deu") == ["0"]
+
+
+def test_without_languages_read_the_longest_title_stays_the_main_feature():
+    assert _main(_localised(([], None), ([], None), seconds=[8399, 8400]), "deu") == ["1"]
+
+
+@pytest.mark.parametrize("clips", [[[1, 2], [1, 2]], [[1, 2], [2, 1]]], ids=["same-order", "other-order"])
+def test_of_titles_playing_the_same_clips_the_one_with_the_preferred_audio_is_kept(clips: list[list[int]]):
+    scan = _localised((["eng", "jpn"], None), (["eng", "deu"], None), clips=clips)
+    assert _main(scan, "deu") == ["1"]
+    # A metadata source's own pick stands.
+    assert _main(scan, "deu", preferred=frozenset({"0"})) == ["0"]
+
+
+def test_copies_with_the_same_languages_keep_the_classifiers_pick():
+    scan = _localised((["eng"], None), (["eng"], None), clips=[[1, 2], [2, 1]])
+    assert _main(scan, "eng") == ["0"]
+
+
+def test_the_languages_reach_the_review_rip_start_and_miss_selections():
+    scan = _localised((["eng"], None), (["deu"], None))
+    preset = _preset(TrackSelection.MAIN_FEATURE)
+    for rows in (
+        select_tracks_for_review("job_x", scan, preset, languages=("deu",)),
+        select_rip_tracks("job_x", scan, preset, languages=("deu",)),
+        select_tracks_on_miss("job_x", scan, preset, MissTitlesKept.PRESET, languages=("deu",)),
+    ):
+        assert [t.source_ref for t in rows if not t.excluded] == ["1"]
