@@ -1571,3 +1571,135 @@ async def test_passthrough_settle_runs_both_settle_hooks(tmp_path: Path, monkeyp
     assert await execute_passthrough_task(db, db.rows["transcode_tasks"][0], hub, _settings(MEDIA_ROOT=str(tmp_path)))
 
     assert_both_hooks_ran(calls, "sap_x")
+
+
+# --- a copy whose destination share dropped its connection starts over ---------------------------------------------
+
+
+def _flaky_mover(failures: list[OSError], size: int = 7) -> tuple[Any, list[int]]:
+    """A mover that raises each of `failures` in turn, then reports `size` bytes copied and returns it."""
+    calls: list[int] = []
+
+    def mover(_source: Path, _final: Path, *, cancel: Any, on_bytes: Any) -> int:
+        calls.append(1)
+        on_bytes(3)
+        if len(calls) <= len(failures):
+            raise failures[len(calls) - 1]
+        return size
+
+    return mover, calls
+
+
+def _dropped() -> OSError:
+    import errno
+
+    return ConnectionAbortedError(errno.ECONNABORTED, "Software caused connection abort")
+
+
+def test_a_copy_that_lost_the_share_starts_over_and_counts_from_zero(monkeypatch: Any, caplog: Any) -> None:
+    import threading
+
+    import arm_backend.passthrough_executor as mod
+
+    monkeypatch.setattr(mod, "MOVE_RETRY_DELAY_SECONDS", 0)
+    mover, calls = _flaky_mover([_dropped(), _dropped()])
+    progress = mod._CopyProgress()
+
+    size = mod._move_retrying_a_dropped_share(
+        mover, Path("/raw/t00.mkv"), Path("/media/m.mkv"), threading.Event(), progress
+    )
+
+    assert size == 7 and len(calls) == 3
+    assert progress.done == 3  # restarted before each new attempt
+    assert "t00.mkv lost the destination's connection" in caplog.text and "attempt 3 of 3" in caplog.text
+
+
+def test_a_copy_that_keeps_losing_the_share_fails_after_the_last_attempt(monkeypatch: Any) -> None:
+    import threading
+
+    import pytest
+
+    import arm_backend.passthrough_executor as mod
+
+    monkeypatch.setattr(mod, "MOVE_RETRY_DELAY_SECONDS", 0)
+    mover, calls = _flaky_mover([_dropped()] * mod.MOVE_ATTEMPTS)
+
+    with pytest.raises(ConnectionAbortedError):
+        mod._move_retrying_a_dropped_share(
+            mover, Path("/raw/t00.mkv"), Path("/media/m.mkv"), threading.Event(), mod._CopyProgress()
+        )
+    assert len(calls) == mod.MOVE_ATTEMPTS
+
+
+def test_any_other_copy_error_is_not_retried() -> None:
+    import errno
+    import threading
+
+    import pytest
+
+    import arm_backend.passthrough_executor as mod
+
+    mover, calls = _flaky_mover([OSError(errno.ENOSPC, "No space left on device")])
+
+    with pytest.raises(OSError, match="No space left"):
+        mod._move_retrying_a_dropped_share(
+            mover, Path("/raw/t00.mkv"), Path("/media/m.mkv"), threading.Event(), mod._CopyProgress()
+        )
+    assert len(calls) == 1
+
+
+def test_a_cancel_during_the_wait_stops_the_retry() -> None:
+    import threading
+
+    import pytest
+
+    import arm_backend.passthrough_executor as mod
+    from arm_common.fileops import CopyCancelled
+
+    mover, calls = _flaky_mover([_dropped()])
+    cancel = threading.Event()
+    cancel.set()
+
+    with pytest.raises(CopyCancelled):
+        mod._move_retrying_a_dropped_share(
+            mover, Path("/raw/t00.mkv"), Path("/media/m.mkv"), cancel, mod._CopyProgress()
+        )
+    assert len(calls) == 1
+
+
+def test_a_folder_move_is_retried_too(tmp_path: Path, monkeypatch: Any) -> None:
+    """A folder copy is staged, so a dropped connection leaves nothing behind that a second attempt would refuse."""
+    import threading
+
+    import arm_backend.passthrough_executor as mod
+
+    monkeypatch.setattr(mod, "MOVE_RETRY_DELAY_SECONDS", 0)
+    mover, calls = _flaky_mover([_dropped()], size=115)
+    monkeypatch.setattr(mod, "move_tree", mover)
+
+    size = mod._move_and_chown(
+        tmp_path / "BDMV",
+        tmp_path / "out",
+        _settings(ARM_TRANSCODE_PUID=""),
+        True,
+        threading.Event(),
+        mod._CopyProgress(),
+    )
+    assert size == 115 and len(calls) == 2
+
+
+def test_a_file_move_is_retried_too(tmp_path: Path, monkeypatch: Any) -> None:
+    import threading
+
+    import arm_backend.passthrough_executor as mod
+
+    monkeypatch.setattr(mod, "MOVE_RETRY_DELAY_SECONDS", 0)
+    raw = tmp_path / "t00.mkv"
+    raw.write_bytes(b"1234567")
+    mover, calls = _flaky_mover([_dropped()])
+    monkeypatch.setattr(mod, "transcode_none", lambda *a, **kw: PlaceResult(size=mover(*a, **kw), linked=False))
+
+    size = mod._move_and_chown(
+        raw, tmp_path / "m.mkv", _settings(ARM_TRANSCODE_PUID=""), False, threading.Event(), mod._CopyProgress()
+    )
+    assert size == 7 and len(calls) == 2
