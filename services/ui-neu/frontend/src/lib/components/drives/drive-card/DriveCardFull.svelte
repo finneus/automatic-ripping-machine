@@ -8,6 +8,7 @@
 		cancelScanLabel,
 		hasLiveJob,
 		isDriveDetached,
+		isManualMode,
 		prescanOverrideCount,
 		startRipBlockedReason
 	} from '$lib/drives/drives';
@@ -44,6 +45,7 @@
 	const isDetached = $derived(isDriveDetached(drive));
 	const startRipBlocked = $derived(startRipBlockedReason(drive));
 	const cancelLabel = $derived(cancelScanLabel(drive));
+	const manualMode = $derived(isManualMode(drive, globalAutoRip));
 	const prescanOverrides = $derived(prescanOverrideCount(drive));
 
 	const pickerSessions = $derived(manualRipSessionChoices(sessions, transcodePresets, $transcoderEnabled));
@@ -127,7 +129,7 @@
 			aria-label="Rip mode"
 			title="Rip on insert (Auto), wait for Start (Manual), or follow the global default"
 			disabled={actions.togglingMode}
-			data-manual={drive.drive_mode === 'manual' || (drive.drive_mode == null && !globalAutoRip)}
+			data-manual={manualMode}
 			value={drive.drive_mode ?? ''}
 			onchange={(e) => actions.setMode(drive.id, (e.currentTarget as HTMLSelectElement).value)}
 		>
@@ -197,6 +199,11 @@
 			>{actions.unenrolling ? 'Unenrolling...' : 'Unenroll'}</button
 		>
 	</div>
+	{#if manualMode}
+		<p class="mt-1 drive-card-mode-hint" data-testid="drive-manual-hint">
+			Manual: a disc inserted here waits until you press Start rip.
+		</p>
+	{/if}
 
 	{#if actions.manualError}
 		<p class="field-error mt-1 drive-card-error" data-testid="drive-manual-error">{actions.manualError}</p>
@@ -324,6 +331,10 @@
 		color: var(--color-primary-text);
 		cursor: pointer;
 		transition: background-color var(--motion-fast) var(--ease);
+	}
+	.drive-card-mode-hint {
+		font-size: 0.6875rem;
+		color: var(--color-text-muted);
 	}
 	.drive-card-mode-btn:hover {
 		background: var(--color-primary-tint-3);
