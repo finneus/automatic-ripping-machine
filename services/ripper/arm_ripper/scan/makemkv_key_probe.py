@@ -15,7 +15,7 @@ PROBE_TIMEOUT_SECONDS = 30.0
 _PROBE_DETAILS: dict[MakemkvKeyState, str] = {
     MakemkvKeyState.VALID: "makemkv key accepted",
     MakemkvKeyState.BINARY_EXPIRED: (
-        "makemkvcon binary expired (MSG:5021); no key overrides — rebuild the ripper image"
+        "makemkvcon binary expired (MSG:5021); no key overrides it, rebuild the ripper image"
     ),
     MakemkvKeyState.UNREGISTERED_OR_EXPIRED: "no valid makemkv key in effect (MSG:5052/5055)",
 }
@@ -68,7 +68,7 @@ async def probe_makemkv_key(key: str | None) -> tuple[MakemkvKeyState, str | Non
     (no disc, no hardware) and classifies the startup MSG codes. NEVER raises —
     every failure maps to a state."""
     if _is_malformed_key(key):
-        return MakemkvKeyState.FORMAT_INVALID, "configured key is not a MakeMKV serial (expected M-…/T-…)"
+        return MakemkvKeyState.FORMAT_INVALID, "configured key is not a MakeMKV serial (expected M-.../T-...)"
 
     cmd = ["makemkvcon", "-r", "--cache=1", "info", "disc:9999"]
     try:

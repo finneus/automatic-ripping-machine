@@ -41,7 +41,7 @@ async def evict_colliding_tasks(db: AsyncSession, paths_by_job: Mapping[str, Col
             status_code=status.HTTP_409_CONFLICT,
             detail=(
                 f"refusing overwrite: {len(in_progress)} task(s) still in_progress at "
-                "colliding paths — cancel them first, then re-apply"
+                "colliding paths: cancel them first, then re-apply"
             ),
         )
 

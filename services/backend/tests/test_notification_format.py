@@ -248,5 +248,5 @@ def test_resolve_title_body_caps_width_spec_amplification() -> None:
         template=None,
         context=ctx,
     )
-    assert len(title) <= 4001  # cap is 4000 chars + 1 ellipsis
-    assert len(body) <= 16001  # cap is 16000 chars + 1 ellipsis
+    assert len(title) <= 4003  # cap is 4000 chars + "..."
+    assert len(body) <= 16003  # cap is 16000 chars + "..."

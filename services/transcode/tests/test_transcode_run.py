@@ -426,7 +426,7 @@ async def test_long_error_is_clipped_and_returns_one(h: Harness) -> None:
     ((args, kwargs),) = h.fail_kwargs
     assert args == ("t1",)
     assert kwargs["last_error"] == m._clip_error(message)
-    assert kwargs["last_error"].startswith("…(truncated)…")
+    assert kwargs["last_error"].startswith("...(truncated)...")
     assert "complete" not in h.names()
     assert h.names()[-1] == "close"
 
@@ -571,8 +571,8 @@ async def test_failed_event_carries_the_clipped_reason(h: Harness, caplog: pytes
     with caplog.at_level(logging.INFO, logger="arm_transcode.main"):
         assert await m.run() == 1
     reason = _events(caplog)["transcode.failed"].fields["reason"]  # type: ignore[attr-defined]
-    assert reason.startswith("…(truncated)…") and reason.endswith("decisive line")
-    assert len(reason) <= m._MAX_ERROR_CHARS + len("…(truncated)…\n")
+    assert reason.startswith("...(truncated)...") and reason.endswith("decisive line")
+    assert len(reason) <= m._MAX_ERROR_CHARS + len("...(truncated)...\n")
     assert h.fail_kwargs == [(("t1",), {"last_error": reason})]
 
 

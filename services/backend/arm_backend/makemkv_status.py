@@ -5,9 +5,9 @@ place so both surfaces describe a given MakemkvKeyState identically."""
 _MAKEMKV_STATE_DETAIL: dict[str, str] = {
     "valid": "MakeMKV key is valid",
     "unregistered_or_expired": "no valid MakeMKV key in effect (evaluation expired)",
-    "binary_expired": "MakeMKV binary is expired — rebuild the ripper image (no key fixes this)",
+    "binary_expired": "MakeMKV binary is expired: rebuild the ripper image (no key fixes this)",
     "format_invalid": "configured key is not a valid MakeMKV serial",
-    "probe_failed": "could not validate — the ripper's makemkvcon probe failed",
+    "probe_failed": "could not validate: the ripper's makemkvcon probe failed",
 }
 
 

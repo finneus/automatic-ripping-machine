@@ -108,7 +108,7 @@ def _clip_error(msg: str) -> str:
     """
     if len(msg) <= _MAX_ERROR_CHARS:
         return msg
-    return "…(truncated)…\n" + msg[-_MAX_ERROR_CHARS:]
+    return "...(truncated)...\n" + msg[-_MAX_ERROR_CHARS:]
 
 
 def _detect_hw_caps() -> HardwareCaps:
